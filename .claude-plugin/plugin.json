@@ -1,0 +1,5 @@
+{
+  "name": "errgrep",
+  "version": "0.1.0",
+  "description": "Three tools, search, files and extract, that start errgrep inside the session's sandbox."
+}

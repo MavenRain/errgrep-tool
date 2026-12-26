@@ -1,0 +1,471 @@
+-- runner.lang: all logic of the errgrep tools search, files and extract.
+-- Stdin: one JSON object, {"tool":"search", "files" or "extract","input":{...}}. Stdout: the whole tool result.
+-- Exit 0: a normal result. Exit 2: an error, with its text on stdout.
+-- Its laws are in runner_test.lang: langc proves the laws of a program at each start, so laws here would make each call slower.
+-- Types. A program cannot declare a family (rule R1, REFUSE_DATA), so each type is an alias over Prod, Sum and the core carriers.
+def FieldName : Type 0 := Text
+
+def Need : Type 0 := Text
+
+def Refusal : Type 0 := Sum JsonErr (Prod FieldName Need)
+
+-- Words of a command line.
+def Words : Type 0 := List Bytes
+
+def Limit : Type 0 := Int
+
+-- Only search has these: its limit, the words of its size limit, and the first input given that acts only in folders.
+def SearchPart : Type 0 := Prod Limit (Prod Words (Option FieldName))
+
+-- search, files or extract.
+def Tool : Type 0 := Sum SearchPart (Sum Unit Unit)
+
+-- The tool, the options of errgrep, the paths.
+def Request : Type 0 := Prod Tool (Prod Words (List FsPath))
+
+-- Gives the options for one part of the input, or refuses it.
+def Rule : Type 0 := Json -> Result Refusal Words
+
+-- A reason to refuse a text, and when it applies.
+def Test : Type 0 := Prod Need (Text -> Bool)
+
+-- A path and what is there. None: nothing, or nothing that can be looked at.
+def Place : Type 0 := Prod FsPath (Option FsKind)
+
+-- An error or a normal result.
+def Reply : Type 0 := Sum Bytes Bytes
+
+def filesTool : Tool := inr (inl unit)
+
+def extractTool : Tool := inr (inr unit)
+
+def errgrep : Bytes := b"/Users/oobi/.local/bin/errgrep"
+
+def maxWhole : Int := 9007199254740991
+
+def refuse : (A : Type 0) -> FieldName -> Need -> Result Refusal A := fun (A : Type 0) (name : FieldName) (need : Need) => resErr Refusal A (inr (pair name need))
+
+def accept : (A : Type 0) -> A -> Result Refusal A := fun (A : Type 0) (a : A) => resOk Refusal A a
+
+def field : (A : Type 0) -> FieldName -> Result Refusal A -> (Json -> Result Refusal A) -> Json -> Result Refusal A := fun (A : Type 0) (name : FieldName) (absent : Result Refusal A) (read : Json -> Result Refusal A) (j : Json) => option absent read (jsonField j name)
+
+def required : (A : Type 0) -> FieldName -> (Json -> Result Refusal A) -> Json -> Result Refusal A := fun (A : Type 0) (name : FieldName) (read : Json -> Result Refusal A) (j : Json) => field A name (refuse A name "is required") read j
+
+def asText : (A : Type 0) -> FieldName -> (Text -> Result Refusal A) -> Json -> Result Refusal A := fun (A : Type 0) (name : FieldName) (read : Text -> Result Refusal A) (j : Json) => option (refuse A name "must be text") read (jsonAsText j)
+
+def isNil : (A : Type 0) -> List A -> Bool := fun (A : Type 0) (xs : List A) => fold (fun (_ : A) (_ : Bool) => false) true xs
+
+def intBytes : Int -> Bytes := fun (n : Int) => textToBytes (intToText n)
+
+def fromTo : Int -> Int -> Int -> Bool := fun (lo hi n : Int) => boolAnd (intLe lo n) (intLe n hi)
+
+def within : Text -> Text -> Bool := fun (inner t : Text) => option false (fun (_ : Nat) => true) (textFind inner t)
+
+-- Tests of a text. The first one that applies gives the reason.
+def tested : FieldName -> List Test -> Text -> Result Refusal Text := fun (name : FieldName) (tests : List Test) (t : Text) => fold (fun (c : Test) (rest : Result Refusal Text) => boolIf (second c t) (refuse Text name (first c)) rest) (accept Text t) tests
+
+def noNul : Test := pair "must not contain a NUL character" (within "\u{0}")
+
+def notEmpty : Test := pair "must not be empty" (textEq "")
+
+def isExtension : Text -> Bool := fun (t : Text) => option false (fun (_ : Prod Unit (List Unit)) => true) (patMatchWhole (then (or wordChar (or (literal "+") (literal "-"))) (zeroOrMore (or wordChar (or (literal "+") (literal "-"))))) t)
+
+def extensionTests : List Test := [pair "must be extensions without the dot (letters, digits, _, + and -)" (fun (t : Text) => boolNot (isExtension t))]
+
+-- The grammar of globs: only forms that errgrep and fd read in the same way. errgrep gives no message if it reads a glob in another way.
+-- These characters stand for themselves. The list holds the characters with a meaning, NUL, and white space other than a space.
+def plainChar : Pattern Unit := anyCharExcept (oneOf "/*?![]\{}\\\u{0}\t\n\u{b}\u{c}\r                 　")
+
+def setChar : Pattern Text := matched (oneOf "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz")
+
+-- The end of a range such as a-c must not be before its start.
+def goesUp : Prod Text (Option Text) -> Bool := fun (r : Prod Text (Option Text)) => option true (fun (last : Text) => boolNot (textLt last (first r))) (second r)
+
+def setRange : Pattern Bool := patMap goesUp (then setChar (optional (skipThen (literal "-") setChar)))
+
+def allTrue : List Bool -> Bool := fun (bs : List Bool) => fold (fun (b rest : Bool) => boolAnd b rest) true bs
+
+-- A set such as [a-c0-9]. A set such as [!a] is refused: in some places it also fits a /, and in some it does not fit a dot at the start of a name.
+def setOf : Pattern Bool := patMap (fun (r : Prod Bool (List Bool)) => boolAnd (first r) (allTrue (second r))) (skipThen (literal "[") (thenSkip (then setRange (zeroOrMore setRange)) (literal "]")))
+
+-- Also true for an empty text.
+def isDots : Text -> Bool := fun (t : Text) => option false (fun (_ : List Unit) => true) (patMatchWhole (zeroOrMore (literal ".")) t)
+
+def isName : Text -> Bool := fun (t : Text) => boolAnd (boolNot (isDots t)) (option false allTrue (patMatchWhole (zeroOrMore (or (patMap (fun (_ : Unit) => true) (or plainChar (oneOf "*?"))) setOf)) t))
+
+-- After **/ alone, a * or ? in the middle also fits a /, and gives files that the name does not fit. Only here is a * at the start right for all names.
+def isSimple : Text -> Bool := fun (t : Text) => option false (fun (_ : Prod (Option Unit) (List Unit)) => true) (patMatchWhole (then (optional (literal "*")) (zeroOrMore (anyCharExcept (oneOf "*?")))) t)
+
+def startsOpen : Text -> Bool := fun (t : Text) => boolOr (textStartsWith "*" t) (textStartsWith "?" t)
+
+-- The ! of a glob, its **/, and the path after them.
+def GlobParts : Type 0 := Prod (Option Unit) (Prod (Option Unit) Text)
+
+def globParts : Text -> Option GlobParts := fun (g : Text) => patMatchWhole (then (optional (literal "!")) (then (optional (literal "**/")) (matched (zeroOrMore anyChar)))) g
+
+def isThere : Option Unit -> Bool := fun (o : Option Unit) => option false (fun (_ : Unit) => true) o
+
+-- fd reads a - after the ! as an option, and ignores white space at the end. A folder is right only after **/ and without a !: errgrep compares the whole path, but fd leaves out folders by the path from the searched folder. Without **/, errgrep compares a file name, and there a * or ? at the start does not fit a dot.
+def isForm : GlobParts -> Bool := fun (r : GlobParts) => (fun (out deep : Bool) (path : Text) => allTrue (listAppend [boolNot (within "**" path), boolNot (textStartsWith "-" path), boolNot (textEndsWith " " path), boolIf (within "/" path) (boolAnd deep (boolNot out)) (boolOr (isSimple path) (boolNot (boolOr deep (startsOpen path))))] (map isName (textSplit "/" path)))) (isThere (first r)) (isThere (first (second r))) (second (second r))
+
+def isGlob : Text -> Bool := fun (g : Text) => option false isForm (globParts g)
+
+-- What errgrep gets for an accepted glob: **/ stands only before a folder or a * at the start, and never after a !.
+def sentGlob : Text -> Text := fun (g : Text) => option g (fun (r : GlobParts) => (fun (path : Text) => boolIf (isThere (first r)) "!{path}" (boolIf (boolOr (within "/" path) (textStartsWith "*" path)) "**/{path}" path)) (second (second r))) (globParts g)
+
+def globTests : List Test := [pair "must be like *.ts, test*.ts, **/*.ts, **/src/*.ts, !*.md or !**/*.md. A folder can stand only after **/, and not after a !. A name without a folder can hold a ?, or a * after its start, only if it starts with another character and has no **/ before it. Give two globs for \{a,b}, write a set like [a-z0-9], and write ? for another special character" (fun (g : Text) => boolNot (isGlob g))]
+
+def textTests : List Test := [notEmpty, noNul, pair "must not contain a line break: the search goes line by line" (within "\n")]
+
+-- The grammar of patterns has only forms that errgrep reads as other engines do. errgrep reads other letters and digits after \ as themselves, and also a [ in a set, and gives no message.
+def letterOrDigit : Pattern Unit := oneOf "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+-- It also reads \< and \> as < and >, a repeat with no first number or with spaces, such as {,3} or {1, 2}, as plain characters, and &&, -- and ~~ in a set as plain characters.
+-- A count of 2^64 or more is read as another number.
+-- (?i) acts on the whole pattern, also from the middle. (?-i) and (?-i:a) do not stop a case option that ignores case, and (?-i:a) does not stop a (?i). Other flags are an error in errgrep.
+-- No line has a \n. A set that starts with [^ never takes a line end, so that \n is right there.
+-- \z and \Z fit at the end of each line. \A fits at the start of each line, but only in a file that starts with such a line.
+def escapeWith : Pattern Unit -> Text -> Pattern Unit := fun (refused : Pattern Unit) (letters : Text) => skipThen (literal "\\") (or (anyCharExcept refused) (oneOf letters))
+
+-- Other engines read these in a set as an operation on two sets.
+def doubled : Pattern Unit := or (literal "&&") (or (literal "--") (literal "~~"))
+
+def setItem : Text -> Text -> Pattern Unit := fun (others letters : Text) => or (skipThen (notAhead doubled) (anyCharExcept (oneOf "\\[]{others}"))) (escapeWith letterOrDigit letters)
+
+-- A ] at the start of a set, also after a ^, stands for itself.
+def setBody : Text -> Text -> Pattern Unit := fun (others letters : Text) => patMap (fun (_ : Prod Unit (List Unit)) => unit) (then (or (literal "]") (setItem others letters)) (zeroOrMore (setItem "" letters)))
+
+def regexSet : Pattern Unit := skipThen (literal "[") (thenSkip (or (skipThen (literal "^") (setBody "" "dDwWsStrn")) (setBody "^" "dDwWsStr")) (literal "]"))
+
+def countDigit : Pattern Unit := oneOf "0123456789"
+
+def threeOf : Pattern Unit -> Pattern Unit := fun (p : Pattern Unit) => skipThen p (skipThen p p)
+
+def tenDigits : Pattern Unit := skipThen (threeOf (threeOf countDigit)) countDigit
+
+-- 1 to 9 digits.
+def rightCount : Pattern (List Unit) := skipThen (notAhead tenDigits) (skipThen countDigit (zeroOrMore countDigit))
+
+-- {1}, {1,} or {1,2}.
+def rightRepeat : Pattern Unit := skipThen (literal "\{") (skipThen (then rightCount (optional (skipThen (literal ",") (optional rightCount)))) (literal "}"))
+
+def blanks : Pattern (List Unit) := zeroOrMore (oneOf " \t")
+
+-- Digits, or none, with blanks around them.
+def looseCount : Pattern (List Unit) := skipThen blanks (thenSkip (zeroOrMore countDigit) blanks)
+
+-- One or two loose counts, but not only blanks: {} and { } are plain characters in each engine.
+def looseRepeat : Pattern Unit := skipThen (literal "\{") (skipThen (notAhead (skipThen blanks (literal "}"))) (skipThen (then looseCount (optional (skipThen (literal ",") looseCount))) (literal "}")))
+
+-- Looks like a repeat, but errgrep does not read it as one, or reads another count.
+def wrongRepeat : Pattern Unit := skipThen (notAhead rightRepeat) looseRepeat
+
+-- Flags without a : and a part, such as (?i) or (?-i).
+def flagGroup : Pattern Unit := skipThen (literal "(?") (skipThen (then (or letterOrDigit (oneOf "^-")) (zeroOrMore (or letterOrDigit (oneOf "^-")))) (literal ")"))
+
+def outsideChar : Pattern Unit := skipThen (notAhead (or (literal "(?-i:") (or flagGroup wrongRepeat))) (anyCharExcept (oneOf "\\["))
+
+-- Only (?i) is a right flag group, and only at the start.
+def isRegex : Text -> Bool := fun (t : Text) => option false (fun (_ : List Unit) => true) (patMatchWhole (skipThen (optional (literal "(?i)")) (zeroOrMore (or outsideChar (or (escapeWith (or letterOrDigit (oneOf "<>")) "dDwWsStrbB") regexSet)))) t)
+
+def regexTests : List Test := listAppend textTests [pair "must have after each \\ one of d D w W s S t r, or a character that is not a letter or digit. Outside a set, \\b and \\B are right too, but not \\< and \\>: write < or > for the character, and \\b for a word limit. For \\A write ^, and for \\z and \\Z write $. \\n can stand only in a set that starts with [^: the search goes line by line. There is no \\1, \\p\{L} or \\x41. The only flag is (?i), at the start. For a part write (?i:...). There is no (?-i). For \{,3} write \{0,3}, and for \{,} write *. A repeat is like \{1,2}: no spaces, and a number has at most 9 digits. For a plain \{ write \\\{. A set must end with ] and cannot have &&, -- or ~~: write the character one time, and a - first or last in the set. A [ in a set must be \\[: write [0-9] or \\d, not [[:digit:]]" (fun (t : Text) => boolNot (isRegex t))]
+
+def pathTests : List Test := [pair "must be absolute paths" (fun (t : Text) => boolNot (textStartsWith "/" t)), noNul, pair "must not contain a line break" (within "\n")]
+
+def eachOf : (A : Type 0) -> (Json -> Result Refusal A) -> List Json -> Result Refusal (List A) := fun (A : Type 0) (read : Json -> Result Refusal A) (js : List Json) => fold (fun (j : Json) (rest : Result Refusal (List A)) => resultBind Refusal A (List A) (read j) (fun (a : A) => resultBind Refusal (List A) (List A) rest (fun (more : List A) => accept (List A) (cons a more)))) (accept (List A) nil) js
+
+def listOf : (A : Type 0) -> FieldName -> Need -> (Json -> Result Refusal A) -> Json -> Result Refusal (List A) := fun (A : Type 0) (name : FieldName) (need : Need) (read : Json -> Result Refusal A) (v : Json) => option (refuse (List A) name need) (eachOf A read) (jsonAsArray v)
+
+def textItem : FieldName -> List Test -> Json -> Result Refusal Text := fun (name : FieldName) (tests : List Test) (v : Json) => option (refuse Text name "must be a list of text") (tested name tests) (jsonAsText v)
+
+def wholeOf : FieldName -> Int -> Int -> Json -> Result Refusal Int := fun (name : FieldName) (lo hi : Int) (v : Json) => (fun (wrong : Result Refusal Int) => option wrong (fun (n : Int) => boolIf (fromTo lo hi n) (accept Int n) wrong) (jsonAsInt v)) (refuse Int name "must be a whole number from {intToText lo} to {intToText hi}")
+
+-- Rules.
+def flag : FieldName -> Bytes -> Rule := fun (name : FieldName) (word : Bytes) (j : Json) => field Words name (accept Words nil) (fun (v : Json) => option (refuse Words name "must be true or false") (fun (yes : Bool) => accept Words (boolIf yes [word] nil)) (jsonAsBool v)) j
+
+def number : FieldName -> Int -> Int -> Bytes -> Rule := fun (name : FieldName) (lo hi : Int) (word : Bytes) (j : Json) => field Words name (accept Words nil) (fun (v : Json) => resultBind Refusal Int Words (wholeOf name lo hi v) (fun (n : Int) => accept Words [word, intBytes n])) j
+
+def oneText : FieldName -> List Test -> Bytes -> Json -> Result Refusal Words := fun (name : FieldName) (tests : List Test) (word : Bytes) (v : Json) => asText Words name (fun (t : Text) => resultBind Refusal Text Words (tested name tests t) (fun (good : Text) => accept Words [word, textToBytes good])) v
+
+-- Each text goes to errgrep after the word, in the form that send gives.
+def textsAs : (Text -> Text) -> FieldName -> List Test -> Bytes -> Rule := fun (send : Text -> Text) (name : FieldName) (tests : List Test) (word : Bytes) (j : Json) => field Words name (accept Words nil) (fun (v : Json) => resultBind Refusal (List Text) Words (listOf Text name "must be a list of text" (textItem name tests) v) (fun (ts : List Text) => accept Words (fold (fun (t : Text) (rest : Words) => cons word (cons (textToBytes (send t)) rest)) nil ts))) j
+
+def texts : FieldName -> List Test -> Bytes -> Rule := textsAs (fun (t : Text) => t)
+
+def choice : FieldName -> Need -> List (Prod Text Words) -> Rule := fun (name : FieldName) (need : Need) (rows : List (Prod Text Words)) (j : Json) => field Words name (accept Words nil) (asText Words name (fun (t : Text) => fold (fun (row : Prod Text Words) (rest : Result Refusal Words) => boolIf (textEq t (first row)) (accept Words (second row)) rest) (refuse Words name need) rows)) j
+
+def has : FieldName -> Json -> Bool := fun (name : FieldName) (j : Json) => option false (fun (_ : Json) => true) (jsonField j name)
+
+def isOn : FieldName -> Json -> Bool := fun (name : FieldName) (j : Json) => option false (fun (v : Json) => option false (fun (yes : Bool) => yes) (jsonAsBool v)) (jsonField j name)
+
+def known : List Text -> Text -> Bool := fun (names : List Text) (name : Text) => fold (fun (n : Text) (acc : Bool) => boolOr acc (textEq n name)) false names
+
+def shows : List Text -> Json -> Bool := fun (names : List Text) (j : Json) => option false (fun (v : Json) => option false (known names) (jsonAsText v)) (jsonField j "show")
+
+def refuseIf : FieldName -> Need -> (Json -> Bool) -> Rule := fun (name : FieldName) (need : Need) (wrong : Json -> Bool) (j : Json) => boolIf (wrong j) (refuse Words name need) (accept Words nil)
+
+def notWith : FieldName -> List Text -> Need -> Rule := fun (name : FieldName) (names : List Text) (need : Need) => refuseIf name need (fun (j : Json) => boolAnd (has name j) (shows names j))
+
+def always : Words -> Rule := fun (ws : Words) (_ : Json) => accept Words ws
+
+def gather : List Rule -> Json -> Result Refusal Words := fun (rules : List Rule) (j : Json) => fold (fun (r : Rule) (rest : Result Refusal Words) => resultBind Refusal Words Words (r j) (fun (ws : Words) => resultBind Refusal Words Words rest (fun (more : Words) => accept Words (listAppend ws more)))) (accept Words nil) rules
+
+-- The bytes of all globs together.
+def globBytes : Json -> Int := fun (j : Json) => option 0 (fun (v : Json) => option 0 (fun (gs : List Json) => fold (fun (g : Json) (rest : Int) => intAdd rest (option 0 (fun (t : Text) => natToInt (bytesLen (textToBytes t))) (jsonAsText g))) 0 gs) (jsonAsArray v)) (jsonField j "globs")
+
+-- The grammar tests of more bytes can need too many steps, so the size comes first.
+def globRule : Rule := fun (j : Json) => resultBind Refusal Words Words (refuseIf "globs" "must have at most 2048 bytes in all" (fun (i : Json) => boolNot (intLe (globBytes i) 2048)) j) (fun (_ : Words) => textsAs sentGlob "globs" globTests b"-g" j)
+
+-- errgrep fails with 1000 types, and cannot start with 4000: each one is two words of the command.
+def maxItems : Int := 200
+
+def itemCount : FieldName -> Json -> Int := fun (name : FieldName) (j : Json) => option 0 (fun (v : Json) => option 0 (fun (items : List Json) => natToInt (listLen items)) (jsonAsArray v)) (jsonField j name)
+
+def withFewItems : FieldName -> Rule -> Rule := fun (name : FieldName) (rule : Rule) (j : Json) => resultBind Refusal Words Words (refuseIf name "must have at most {intToText maxItems} items" (fun (i : Json) => boolNot (intLe (itemCount name i) maxItems)) j) (fun (_ : Words) => rule j)
+
+-- These inputs act only in folders.
+def folderRules : List (Prod FieldName Rule) := [pair "types" (withFewItems "types" (texts "types" extensionTests b"-t")), pair "globs" (withFewItems "globs" globRule), pair "hidden" (flag "hidden" b"--hidden"), pair "no_ignore" (flag "no_ignore" b"--no-ignore"), pair "max_depth" (number "max_depth" 1 maxWhole b"-d")]
+
+def folderWords : List Rule := map (fun (r : Prod FieldName Rule) => second r) folderRules
+
+def gives : Rule -> Json -> Bool := fun (r : Rule) (j : Json) => resultCase Refusal Words Bool (fun (_ : Refusal) => false) (fun (ws : Words) => boolNot (isNil Bytes ws)) (r j)
+
+def firstForFolders : Json -> Option FieldName := fun (j : Json) => fold (fun (r : Prod FieldName Rule) (rest : Option FieldName) => boolIf (gives (second r) j) (some (first r)) rest) none folderRules
+
+def caseRule : Rule := choice "case" "must be \"sensitive\", \"ignore\" or \"smart\"" [pair "sensitive" nil, pair "ignore" [b"-i"], pair "smart" [b"-S"]]
+
+def showRule : Rule := choice "show" "must be \"lines\", \"files\", \"count\" or \"matches\"" [pair "lines" nil, pair "files" [b"-l"], pair "count" [b"-c"], pair "matches" [b"-o"]]
+
+def sizeRule : Rule := number "max_file_bytes" 1 maxWhole b"--max-file-bytes"
+
+def columnsRule : Rule := number "max_columns" 1 2000 b"--max-columns"
+
+def limitOf : Json -> Result Refusal Limit := fun (j : Json) => field Limit "limit" (accept Limit 200) (wholeOf "limit" 1 2000) j
+
+def limitRule : Rule := fun (j : Json) => resultBind Refusal Limit Words (limitOf j) (fun (n : Limit) => accept Words [b"--limit", intBytes n])
+
+def patternWords : List Test -> Json -> Result Refusal Words := fun (tests : List Test) => oneText "pattern" tests b"-e"
+
+-- With fixed, the pattern is plain text.
+def searchPattern : Rule := fun (j : Json) => required Words "pattern" (patternWords (boolIf (isOn "fixed" j) textTests regexTests)) j
+
+def summaries : List Text := ["files", "count"]
+
+def notLines : List Text := ["files", "count", "matches"]
+
+-- errgrep would ignore the first input of each pair and say nothing.
+def searchPairs : List Rule := [notWith "context" notLines "works only with show \"lines\"", notWith "before" notLines "works only with show \"lines\"", notWith "after" notLines "works only with show \"lines\"", notWith "max_per_file" summaries "does not work with show \"files\" or \"count\"", notWith "max_columns" summaries "does not work with show \"files\" or \"count\"", refuseIf "invert" "does not work with show \"matches\"" (fun (j : Json) => boolAnd (isOn "invert" j) (shows ["matches"] j))]
+
+def searchRules : List Rule := listAppend [searchPattern, flag "fixed" b"-F", flag "word" b"-w", flag "invert" b"-v", caseRule, showRule, number "context" 0 100 b"-C", number "before" 0 100 b"-B", number "after" 0 100 b"-A"] (listAppend folderWords (listAppend [number "max_per_file" 1 maxWhole b"-m", sizeRule, limitRule, columnsRule] searchPairs))
+
+def filesRules : List Rule := cons (always [b"--files", b"--limit", b"0"]) folderWords
+
+def lineAt : FieldName -> Json -> Result Refusal (Option Int) := fun (name : FieldName) (j : Json) => field (Option Int) name (accept (Option Int) none) (fun (v : Json) => resultBind Refusal Int (Option Int) (wholeOf name 1 maxWhole v) (fun (n : Int) => accept (Option Int) (some n))) j
+
+def lineText : Option Int -> Text := fun (n : Option Int) => option "" (fun (i : Int) => intToText i) n
+
+def isBackwards : Option Int -> Option Int -> Bool := fun (start end : Option Int) => option false (fun (s : Int) => option false (fun (e : Int) => boolNot (intLe s e)) end) start
+
+def lineRange : Option Int -> Option Int -> Result Refusal Words := fun (start end : Option Int) => boolIf (isBackwards start end) (refuse Words "end_line" "must not be less than start_line") (accept Words [b"--lines", textToBytes "{lineText start}:{lineText end}"])
+
+def hasRange : Json -> Bool := fun (j : Json) => boolOr (has "start_line" j) (has "end_line" j)
+
+def rangeRule : Rule := fun (j : Json) => boolIf (hasRange j) (resultBind Refusal (Option Int) Words (lineAt "start_line" j) (fun (start : Option Int) => resultBind Refusal (Option Int) Words (lineAt "end_line" j) (lineRange start))) (accept Words nil)
+
+def fieldNumber : Json -> Result Refusal Int := fun (v : Json) => option (refuse Int "fields" "must be a list of whole numbers") (accept Int) (jsonAsInt v)
+
+def fieldWords : List Int -> Result Refusal Words := fun (ns : List Int) => boolIf (isNil Int ns) (refuse Words "fields" "must not be empty") (accept Words [b"--fields", textToBytes (textJoin "," (map (fun (n : Int) => intToText n) ns))])
+
+def fieldsRule : Rule := withFewItems "fields" (field Words "fields" (accept Words nil) (fun (v : Json) => resultBind Refusal (List Int) Words (listOf Int "fields" "must be a list of whole numbers" fieldNumber v) fieldWords))
+
+def withFields : FieldName -> Rule := fun (name : FieldName) => refuseIf name "works only with fields" (fun (j : Json) => boolAnd (has name j) (boolNot (has "fields" j)))
+
+-- With fields and no pattern, errgrep would take the first path as the pattern, so it gets an empty one, which fits each line.
+def linePattern : Rule := fun (j : Json) => field Words "pattern" (accept Words (boolIf (has "fields" j) [b"-e", b""] nil)) (patternWords regexTests) j
+
+def extractRules : List Rule := [refuseIf "start_line, end_line or fields" "is required" (fun (j : Json) => boolNot (boolOr (hasRange j) (has "fields" j))), rangeRule, fieldsRule, withFields "separator", withFields "output_separator", field Words "separator" (accept Words nil) (oneText "separator" [notEmpty, noNul] b"--sep"), field Words "output_separator" (accept Words nil) (oneText "output_separator" [noNul] b"--ofs"), linePattern, columnsRule, always [b"--limit", b"0"]]
+
+def pathItem : Json -> Result Refusal FsPath := fun (v : Json) => resultBind Refusal Text FsPath (textItem "paths" pathTests v) (fun (t : Text) => option (refuse FsPath "paths" "must be paths of at most 1023 bytes") (accept FsPath) (fsPath (textToBytes t)))
+
+def pathsOf : Json -> Result Refusal (List FsPath) := required (List FsPath) "paths" (fun (v : Json) => resultBind Refusal (List FsPath) (List FsPath) (listOf FsPath "paths" "must be a list of text" pathItem v) (fun (ps : List FsPath) => boolIf (fromTo 1 64 (natToInt (listLen ps))) (accept (List FsPath) ps) (refuse (List FsPath) "paths" "must have 1 to 64 paths")))
+
+def onlyFields : List FieldName -> Need -> Map Text Json -> Result Refusal Unit := fun (names : List FieldName) (need : Need) (m : Map Text Json) => mapFold (fun (name : Text) (_ : Json) (acc : Result Refusal Unit) => boolIf (known names name) acc (refuse Unit name need)) (accept Unit unit) m
+
+def inputOf : List FieldName -> Need -> Json -> Result Refusal Json := fun (names : List FieldName) (need : Need) (j : Json) => required Json "input" (fun (v : Json) => option (refuse Json "input" "must be a JSON object") (fun (m : Map Text Json) => resultBind Refusal Unit Json (onlyFields names need m) (fun (_ : Unit) => accept Json v)) (jsonAsObject v)) j
+
+def folderFields : List FieldName := map (fun (r : Prod FieldName Rule) => first r) folderRules
+
+def filesFields : List FieldName := cons "paths" folderFields
+
+def searchFields : List FieldName := listAppend ["pattern", "fixed", "word", "invert", "case", "show", "context", "before", "after", "max_per_file", "max_file_bytes", "limit", "max_columns"] filesFields
+
+def extractFields : List FieldName := ["paths", "start_line", "end_line", "fields", "separator", "output_separator", "pattern", "max_columns"]
+
+def requestOf : (Json -> Result Refusal Tool) -> List Rule -> Json -> Result Refusal Request := fun (toolOf : Json -> Result Refusal Tool) (rules : List Rule) (v : Json) => resultBind Refusal (List FsPath) Request (pathsOf v) (fun (ps : List FsPath) => resultBind Refusal Words Request (gather rules v) (fun (ws : Words) => resultBind Refusal Tool Request (toolOf v) (fun (tool : Tool) => accept Request (pair tool (pair ws ps)))))
+
+def searchTool : Json -> Result Refusal Tool := fun (v : Json) => resultBind Refusal Limit Tool (limitOf v) (fun (n : Limit) => resultBind Refusal Words Tool (sizeRule v) (fun (size : Words) => accept Tool (inl (pair n (pair size (firstForFolders v))))))
+
+def searchRequest : Json -> Result Refusal Request := fun (j : Json) => resultBind Refusal Json Request (inputOf searchFields "is not an input of search" j) (requestOf searchTool searchRules)
+
+def filesRequest : Json -> Result Refusal Request := fun (j : Json) => resultBind Refusal Json Request (inputOf filesFields "is not an input of files" j) (requestOf (fun (_ : Json) => accept Tool filesTool) filesRules)
+
+def extractRequest : Json -> Result Refusal Request := fun (j : Json) => resultBind Refusal Json Request (inputOf extractFields "is not an input of extract" j) (requestOf (fun (_ : Json) => accept Tool extractTool) extractRules)
+
+def badTool : Result Refusal Request := refuse Request "tool" "must be \"search\", \"files\" or \"extract\""
+
+def toolRequest : Json -> Result Refusal Request := fun (j : Json) => required Request "tool" (fun (v : Json) => option badTool (fun (t : Text) => boolIf (textEq t "search") (searchRequest j) (boolIf (textEq t "files") (filesRequest j) (boolIf (textEq t "extract") (extractRequest j) badTool))) (jsonAsText v)) j
+
+def parse : Text -> Result Refusal Request := fun (t : Text) => resultCase JsonErr Json (Result Refusal Request) (fun (e : JsonErr) => resErr Refusal Request (inl e)) (fun (j : Json) => option (refuse Request "request" "must be a JSON object") (fun (_ : Map Text Json) => toolRequest j) (jsonAsObject j)) (jsonParse t)
+
+-- The result.
+def requestCap : Nat := 32768
+
+-- The runner reads more than a request can have, so that the loader can write all of it and then get the refusal.
+def stdinCap : Nat := 1048576
+
+def stdoutCap : Nat := 4194304
+
+def stderrCap : Nat := 1048576
+
+def shownStdout : Nat := 8000
+
+def shownStderr : Nat := 2000
+
+def join : List Bytes -> Bytes := fun (parts : List Bytes) => fold (fun (b acc : Bytes) => bytesConcat b acc) b"" parts
+
+def natBytes : Nat -> Bytes := fun (n : Nat) => intBytes (natToInt n)
+
+def lenOf : Bytes -> Int := fun (b : Bytes) => natToInt (bytesLen b)
+
+def part : Bytes -> Int -> Int -> Bytes := fun (b : Bytes) (lo hi : Int) => option b"" (fun (l : Nat) => option b"" (fun (h : Nat) => bytesSlice b l h) (intToNat hi)) (intToNat lo)
+
+def isMidChar : Bytes -> Bool := fun (c : Bytes) => boolAnd (boolNot (bytesLt c b"\x80")) (bytesLt c b"\xc0")
+
+-- The end of the last whole line in the first bytes, or 0.
+def lineCut : Nat -> Bytes -> Int := fun (limit : Nat) (b : Bytes) => fold (fun (i : Int) => boolIf (bytesEq (part b (intSub i 1) i) b"\n") i (intSub i 1)) (natToInt limit) limit
+
+-- A cut moves at most 3 bytes back, so that it does not split a UTF-8 character.
+def charCut : Nat -> Bytes -> Int := fun (limit : Nat) (b : Bytes) => fold (fun (i : Int) => boolIf (isMidChar (part b i (intAdd i 1))) (intSub i 1) i) (natToInt limit) 3
+
+def cutAt : Nat -> Bytes -> Int := fun (limit : Nat) (b : Bytes) => (fun (i : Int) => boolIf (intLe i 0) (charCut limit b) i) (lineCut limit b)
+
+def endLine : Bytes -> Bytes := fun (b : Bytes) => boolIf (boolOr (bytesEq b b"") (bytesEq (part b (intSub (lenOf b) 1) (lenOf b)) b"\n")) b (bytesConcat b b"\n")
+
+def cutWithNote : Bytes -> Bytes -> Int -> Bytes := fun (hint b : Bytes) (n : Int) => join [endLine (part b 0 n), b"--- cut: ", intBytes n, b" of ", intBytes (lenOf b), b" bytes are shown", hint, b"\n"]
+
+-- The functions of Unit keep the search for the cut, one step for each byte of the limit, out of the calls that need no cut.
+def cut : Bytes -> Nat -> Bytes -> Bytes := fun (hint : Bytes) (limit : Nat) (b : Bytes) => boolIf (intLe (lenOf b) (natToInt limit)) (fun (_ : Unit) => endLine b) (fun (_ : Unit) => cutWithNote hint b (cutAt limit b)) unit
+
+def errorPart : Bytes -> Bytes := fun (err : Bytes) => boolIf (bytesEq err b"") b"" (bytesConcat b"--- errors\n" (cut b"" shownStderr err))
+
+-- What errgrep prints as its last line when it stops at the limit, with the line break before it.
+def limitMark : Limit -> Bytes := fun (n : Limit) => textToBytes "\n[errgrep: truncated at {intToText n} matches; pass --limit 0 or narrow scope]\n"
+
+def limitNote : Limit -> Bytes := fun (n : Limit) => textToBytes "--- limit: errgrep stopped at {intToText n} results; narrow the call or set limit (at most 2000)\n"
+
+def searchHint : Bytes := b"; narrow the pattern or the paths, or use show \"files\" or \"count\""
+
+-- Where the mark starts, if the output ends with it.
+def markStart : Limit -> Bytes -> Int := fun (n : Limit) (out : Bytes) => intSub (lenOf out) (lenOf (limitMark n))
+
+def shownSearch : Bytes -> Limit -> Bytes := fun (out : Bytes) (n : Limit) => boolIf (bytesEq (part out (markStart n out) (lenOf out)) (limitMark n)) (bytesConcat (cut searchHint shownStdout (part out 0 (intAdd (markStart n out) 1))) (limitNote n)) (cut searchHint shownStdout out)
+
+def shown : Tool -> Bytes -> Bytes := fun (tool : Tool) (out : Bytes) => either (fun (s : SearchPart) => shownSearch out (first s)) (fun (other : Sum Unit Unit) => cut (either (fun (_ : Unit) => b"; narrow the paths, types or globs") (fun (_ : Unit) => b"; ask for fewer lines or fields") other) shownStdout out) tool
+
+def noResult : Tool -> Bytes := fun (tool : Tool) => either (fun (_ : SearchPart) => b"no matches\n") (fun (other : Sum Unit Unit) => either (fun (_ : Unit) => b"no files\n") (fun (_ : Unit) => b"no lines\n") other) tool
+
+def fault : List Bytes -> Reply := fun (parts : List Bytes) => inl (join parts)
+
+def normal : List Bytes -> Reply := fun (parts : List Bytes) => inr (join parts)
+
+-- Exit 2 with some output is a normal result: a part of the paths could not be read.
+def isNormal : Nat -> Bytes -> Bool := fun (code : Nat) (out : Bytes) => boolOr (intLe (natToInt code) 1) (boolAnd (intEq (natToInt code) 2) (boolNot (bytesEq out b"")))
+
+-- With exit 125 and one of these marks, errgrep needed more memory or more steps than langc allows.
+def limitMarks : List Text := ["langc: RUN_OOM: ", "langc: RUN_FUEL: "]
+
+def hasMark : Bytes -> Bool := fun (err : Bytes) => option false (fun (t : Text) => fold (fun (mark : Text) (found : Bool) => boolOr found (intLe 2 (natToInt (listLen (textSplit mark t))))) false limitMarks) (bytesToText err)
+
+-- What needs less memory or fewer steps. A smaller limit or a count does not help.
+def lessWork : Tool -> Bytes := fun (tool : Tool) => either (fun (_ : SearchPart) => b"use show \"files\", or a pattern that fits fewer lines") (fun (other : Sum Unit Unit) => either (fun (_ : Unit) => b"narrow the paths, types or globs") (fun (_ : Unit) => b"ask for fewer lines or fields, or use a pattern that fits fewer lines") other) tool
+
+def advice : Tool -> Nat -> Bytes -> Bytes := fun (tool : Tool) (code : Nat) (err : Bytes) => boolIf (boolAnd (intEq (natToInt code) 125) (hasMark err)) (join [b"errgrep ran out of memory or steps: ", lessWork tool, b"\n"]) b""
+
+def exited : Tool -> Bytes -> Nat -> Bytes -> Bytes -> Reply := fun (tool : Tool) (skipped : Bytes) (code : Nat) (out err : Bytes) => boolIf (isNormal code out) (normal [boolIf (intEq (natToInt code) 1) (noResult tool) (shown tool out), errorPart err, skipped]) (fault [b"errgrep gave exit ", natBytes code, b"\n", cut b"" shownStderr err, advice tool code err])
+
+def reply : Tool -> Bytes -> ProcResult -> Reply := fun (tool : Tool) (skipped : Bytes) (r : ProcResult) => fold (exited tool skipped) (fun (sig : Nat) (_ _ : Bytes) => fault [b"errgrep was stopped by signal ", natBytes sig, b"\n"]) (fun (_ : FsErr) => fault [b"errgrep could not be started: look at ", errgrep, b"\n"]) (fun (_ _ : Bytes) => fault [b"stopped after 120 s: narrow the paths\n"]) (fault [b"stopped: more than ", natBytes stdoutCap, b" bytes of output or ", natBytes stderrCap, b" bytes of errors; narrow the call\n"]) r
+
+def commandLine : Words -> List FsPath -> Words := fun (options : Words) (ps : List FsPath) => cons errgrep (listAppend options (cons b"--" (map (fun (p : FsPath) => fsPathBytes p) ps)))
+
+def specOf : Request -> Option CmdSpec := fun (r : Request) => cmdSpec (commandLine (first (second r)) (second (second r))) (durationOf 120000000000) stdoutCap stderrCap
+
+-- Paths.
+def hasKind : Bool -> Bool -> Bool -> Option FsKind -> Bool := fun (file folder other : Bool) (k : Option FsKind) => option false (fun (x : FsKind) => fold file folder other other x) k
+
+def isFile : Option FsKind -> Bool := hasKind true false false
+
+def isFolder : Option FsKind -> Bool := hasKind false true false
+
+def placesWhere : (Option FsKind -> Bool) -> List Place -> List FsPath := fun (want : Option FsKind -> Bool) (places : List Place) => fold (fun (p : Place) (rest : List FsPath) => boolIf (want (second p)) (cons (first p) rest) rest) nil places
+
+def pathText : FsPath -> Text := fun (p : FsPath) => option "" (fun (t : Text) => t) (bytesToText (fsPathBytes p))
+
+def noneOf : (Text -> Need) -> List FsPath -> Result Refusal Unit := fun (need : Text -> Need) (ps : List FsPath) => fold (fun (p : FsPath) (_ : Result Refusal Unit) => refuse Unit "paths" (need (pathText p))) (accept Unit unit) ps
+
+def foldersOnly : Option FieldName -> List Place -> Result Refusal Unit := fun (name : Option FieldName) (places : List Place) => boolIf (boolAnd (isNil FsPath (placesWhere isFolder places)) (boolNot (isNil FsPath (placesWhere isFile places)))) (option (accept Unit unit) (fun (n : FieldName) => refuse Unit n "acts only in folders, and no path is a folder") name) (accept Unit unit)
+
+-- Refuses what errgrep would ignore for these paths, and a pipe or a device, because errgrep could wait for it. It reports a missing path itself.
+def preflight : Tool -> List Place -> Result Refusal Unit := fun (tool : Tool) (places : List Place) => either (fun (s : SearchPart) => resultBind Refusal Unit Unit (noneOf (fun (t : Text) => "must be files or folders: {t} is neither") (placesWhere (hasKind false false true) places)) (fun (_ : Unit) => foldersOnly (second (second s)) places)) (fun (other : Sum Unit Unit) => either (fun (_ : Unit) => noneOf (fun (t : Text) => "must be folders: {t} is not a folder") (placesWhere (hasKind true false true) places)) (fun (_ : Unit) => noneOf (fun (t : Text) => "must be files: {t} is not a file") (placesWhere (hasKind false true true) places)) other) tool
+
+-- errgrep says nothing about a named file that it skips. A second call with an empty pattern lists the files that it can read.
+def wantsCheck : List Place -> ProcResult -> Bool := fun (places : List Place) (r : ProcResult) => boolAnd (boolNot (isNil FsPath (placesWhere isFile places))) (fold (fun (code : Nat) (out _ : Bytes) => boolAnd (isNormal code out) (boolOr (intEq (natToInt code) 1) (intLe 2 (natToInt (listLen places))))) (fun (_ : Nat) (_ _ : Bytes) => false) (fun (_ : FsErr) => false) (fun (_ _ : Bytes) => false) false r)
+
+def skipWords : Tool -> List FsPath -> Words := fun (tool : Tool) (files : List FsPath) => commandLine (listAppend [b"-l", b"-F", b"-e", b""] (either (fun (s : SearchPart) => first (second s)) (fun (_ : Sum Unit Unit) => nil) tool)) files
+
+def noNames : List Text := nil
+
+def noPaths : List FsPath := nil
+
+def notListed : Bytes -> List FsPath -> List FsPath := fun (listing : Bytes) (files : List FsPath) => (fun (names : List Text) => fold (fun (p : FsPath) (rest : List FsPath) => boolIf (known names (pathText p)) rest (cons p rest)) noPaths files) (option noNames (fun (t : Text) => textSplit "\n" t) (bytesToText listing))
+
+def skippedText : List FsPath -> Bytes := fun (files : List FsPath) => boolIf (isNil FsPath files) b"" (bytesConcat b"--- skipped\nnot UTF-8 text, too large (over 2 MiB, or over max_file_bytes in search) or not readable:\n" (join (map (fun (p : FsPath) => bytesConcat (fsPathBytes p) b"\n") files)))
+
+def checkFailed : Bytes := b"--- skipped\nthe check for skipped files failed\n"
+
+def skipNote : List FsPath -> ProcResult -> Bytes := fun (files : List FsPath) (r : ProcResult) => fold (fun (code : Nat) (out _ : Bytes) => boolIf (intLe (natToInt code) 2) (skippedText (notListed out files)) checkFailed) (fun (_ : Nat) (_ _ : Bytes) => checkFailed) (fun (_ : FsErr) => checkFailed) (fun (_ _ : Bytes) => checkFailed) checkFailed r
+
+-- The run.
+def jsonErrAt : JsonErr -> Nat := fun (e : JsonErr) => fold (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) (fun (n : Nat) => n) e
+
+def refusalLine : Refusal -> Bytes := fun (r : Refusal) => textToBytes (either (fun (e : JsonErr) => "refused: the request is not valid JSON (character {intToText (natToInt (jsonErrAt e))})\n") (fun (f : Prod FieldName Need) => "refused: {first f} {second f}\n") r)
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def say : Bytes -> ExitCode -> Script ExitCode := fun (b : Bytes) (code : ExitCode) => scriptBind (Result StdioErr Unit) ExitCode (writeStdout b) (fun (r : Result StdioErr Unit) => scriptPure ExitCode (resultCase StdioErr Unit ExitCode (fun (_ : StdioErr) => exitCodeOf 1) (fun (_ : Unit) => code) r))
+
+def refused : Refusal -> Script ExitCode := fun (r : Refusal) => say (refusalLine r) (exitCodeOf 2)
+
+def send : Reply -> Script ExitCode := fun (r : Reply) => either (fun (b : Bytes) => say b (exitCodeOf 2)) (fun (b : Bytes) => say b (exitCodeOf 0)) r
+
+def lookAt : FsPath -> Script Place := fun (p : FsPath) => scriptBind (Result FsErr FsStat) Place (fsStat p true) (fun (r : Result FsErr FsStat) => scriptPure Place (pair p (resultCase FsErr FsStat (Option FsKind) (fun (_ : FsErr) => none) (fun (s : FsStat) => some (fsStatKind s)) r)))
+
+def lookAll : List FsPath -> Script (List Place) := fun (ps : List FsPath) => fold (fun (p : FsPath) (rest : Script (List Place)) => scriptBind Place (List Place) (lookAt p) (fun (q : Place) => scriptBind (List Place) (List Place) rest (fun (more : List Place) => scriptPure (List Place) (cons q more)))) (scriptPure (List Place) nil) ps
+
+def findSkipped : Tool -> List FsPath -> Script Bytes := fun (tool : Tool) (files : List FsPath) => option (scriptPure Bytes checkFailed) (fun (sp : CmdSpec) => scriptBind ProcResult Bytes (procRun sp b"") (fun (r : ProcResult) => scriptPure Bytes (skipNote files r))) (cmdSpec (skipWords tool files) (durationOf 10000000000) 1048576 65536)
+
+def finish : Tool -> List Place -> ProcResult -> Script ExitCode := fun (tool : Tool) (places : List Place) (r : ProcResult) => scriptBind Bytes ExitCode (boolIf (wantsCheck places r) (findSkipped tool (placesWhere isFile places)) (scriptPure Bytes b"")) (fun (skipped : Bytes) => send (reply tool skipped r))
+
+def start : Request -> List Place -> Script ExitCode := fun (r : Request) (places : List Place) => option (refused (inr (pair "input" "must fit in a command of at most 65536 bytes"))) (fun (sp : CmdSpec) => scriptBind ProcResult ExitCode (procRun sp b"") (finish (first r) places)) (specOf r)
+
+def perform : Request -> Script ExitCode := fun (r : Request) => scriptBind (List Place) ExitCode (lookAll (second (second r))) (fun (places : List Place) => resultCase Refusal Unit (Script ExitCode) refused (fun (_ : Unit) => start r places) (preflight (first r) places))
+
+def badRequest : Need -> Result Refusal Request := refuse Request "request"
+
+def tooLong : Need := "must be at most {intToText (natToInt requestCap)} bytes"
+
+-- To parse a longer request can need too many steps.
+def readRequest : Bytes -> Result Refusal Request := fun (raw : Bytes) => boolIf (intLe (lenOf raw) (natToInt requestCap)) (fun (_ : Unit) => option (badRequest "must be UTF-8 text") parse (bytesToText raw)) (fun (_ : Unit) => badRequest tooLong) unit
+
+def answer : Bytes -> Script ExitCode := fun (raw : Bytes) => resultCase Refusal Request (Script ExitCode) refused perform (readRequest raw)
+
+def main : Entry := entryOf 16777216 0 (scriptBind (Capped StdioErr Bytes) ExitCode (readStdin stdinCap) (fun (r : Capped StdioErr Bytes) => fold answer (refused (inr (pair "request" tooLong))) (fun (_ : StdioErr) => refused (inr (pair "request" "could not be read"))) r)) onInt

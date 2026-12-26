@@ -1,0 +1,393 @@
+-- runner_test.lang: black-box tests of runner.lang through its real stdin, stdout and exit code, on files that it makes itself.
+-- langc run runner_test.lang main [RUNNER]
+import "runner.lang" (Words, Limit, Tool, Request, FieldName, Need, Refusal, Place, Reply, refuse, accept, filesTool, extractTool, parse, refusalLine, commandLine, skipWords, specOf, cut, isMidChar, part, lenOf, shown, errorPart, limitMark, advice, reply, isFile, isFolder, preflight, wantsCheck, skipNote, readRequest, isRegex)
+
+-- The folder with the test files.
+def Folder : Type 0 := Text
+
+def CaseName : Type 0 := Text
+
+-- The exit code of a program and all that it wrote. None: it did not end by itself.
+def Seen : Type 0 := Option (Prod Nat Bytes)
+
+-- The words of the errgrep call with the same output, or the exit code and the text of the runner. @ is the folder.
+def Want : Type 0 := Sum Text (Prod Nat Text)
+
+-- Name, request, wanted result.
+def Case : Type 0 := Prod CaseName (Prod Text Want)
+
+-- Passed, failed.
+def TestTally : Type 0 := Prod Int Int
+
+def notSeen : Seen := none
+
+def swap : Text -> Text -> Text -> Text := fun (old new t : Text) => textJoin new (textSplit old t)
+
+def inFolder : Folder -> Text -> Text := fun (d : Folder) (t : Text) => swap "@" d t
+
+-- A request is written with ' in place of the quotes of JSON.
+def asJson : Folder -> Text -> Bytes := fun (d : Folder) (t : Text) => textToBytes (swap "'" "\"" (inFolder d t))
+
+-- The words of a command, with ~ between them.
+def wordsOf : Text -> Words := fun (t : Text) => map textToBytes (textSplit "~" t)
+
+def meets : Seen -> Seen -> Bool := fun (seen want : Seen) => option false (fun (s : Prod Nat Bytes) => option false (fun (w : Prod Nat Bytes) => boolAnd (intEq (natToInt (first s)) (natToInt (first w))) (bytesEq (second s) (second w))) want) seen
+
+-- A direct call proves something only if errgrep found something.
+def foundSome : Seen -> Seen := fun (s : Seen) => option notSeen (fun (p : Prod Nat Bytes) => boolIf (boolAnd (intEq (natToInt (first p)) 0) (boolNot (bytesEq (second p) b""))) s notSeen) s
+
+def seenOf : ProcResult -> Seen := fun (r : ProcResult) => fold (fun (code : Nat) (out err : Bytes) => some (pair code (bytesConcat out err))) (fun (_ : Nat) (_ _ : Bytes) => notSeen) (fun (_ : FsErr) => notSeen) (fun (_ _ : Bytes) => notSeen) notSeen r
+
+def seenText : Seen -> Bytes := fun (s : Seen) => option b"no exit code\n" (fun (p : Prod Nat Bytes) => bytesConcat (textToBytes "exit {intToText (natToInt (first p))}\n") (bytesSlice (second p) 0 600)) s
+
+def lineOf : CaseName -> Seen -> Seen -> Bytes := fun (name : CaseName) (seen want : Seen) => boolIf (meets seen want) (textToBytes "ok   {name}\n") (bytesConcat (textToBytes "FAIL {name}, got ") (bytesConcat (seenText seen) (bytesConcat b"\nwanted " (bytesConcat (seenText want) b"\n"))))
+
+def count : Bool -> TestTally -> TestTally := fun (passed : Bool) (t : TestTally) => boolIf passed (pair (intAdd (first t) 1) (second t)) (pair (first t) (intAdd (second t) 1))
+
+def endOf : TestTally -> Prod Text ExitCode := fun (t : TestTally) => pair "{intToText (first t)} passed, {intToText (second t)} failed\n" (boolIf (boolAnd (intEq (second t) 0) (intLe 1 (first t))) (exitCodeOf 0) (exitCodeOf 1))
+
+def call : Text -> Text -> Text := fun (tool input : Text) => "\{'tool':'{tool}','input':\{{input}}}"
+
+def same : CaseName -> Text -> Text -> Text -> Case := fun (name : CaseName) (tool input options : Text) => pair name (pair (call tool input) (inl options))
+
+def prints : CaseName -> Text -> Text -> Nat -> Text -> Case := fun (name : CaseName) (tool input : Text) (code : Nat) (text : Text) => pair name (pair (call tool input) (inr (pair code text)))
+
+-- Files.
+def manyLines : Bytes := fold (fun (b : Bytes) => bytesConcat b"xxxxxxxxxx\n" b) b"" 999
+
+-- 4 MiB.
+def bigText : Bytes := fold (fun (b : Bytes) => bytesConcat b b) b"aaaaaaa\n" 19
+
+-- 1999 letters and a line end.
+def wideLine : Text := "{fold (fun (t : Text) => "a{t}") "" 1999}\n"
+
+-- 1000 of these lines.
+def wideLines : Bytes := (fun (ten : Bytes -> Bytes) => ten (ten (ten (textToBytes wideLine)))) (fun (b : Bytes) => fold (fun (more : Bytes) => bytesConcat b more) b"" 10)
+
+-- 10000 lines of 7 letters.
+def shortLines : Bytes := part (fold (fun (b : Bytes) => bytesConcat b b) b"xxxxxxx\n" 14) 0 80000
+
+-- 1048576 lines of one letter in 2 MiB, the largest file that errgrep reads. To show each line needs more memory than errgrep has.
+def letterLines : Bytes := fold (fun (b : Bytes) => bytesConcat b b) b"x\n" 20
+
+def fixtures : List (Prod Bytes Bytes) := [pair b"short.txt" shortLines, pair b"letters.txt" letterLines, pair b"a.txt" b"alpha -x one\nBeta two\nalpha,3,\"q\" $HOME\n\nlast line alpha\nAlpha two\n", pair b"t.csv" b"a,b,c\nd,e,f\n\ng,h,i\n", pair b"empty.txt" b"", pair b"nul.bin" b"alpha\x00\n", pair b"latin.txt" b"alph\xe9 alpha\n", pair b"many.txt" manyLines, pair b"wide.txt" wideLines, pair b"wide2.txt" wideLines, pair b"wide3.txt" wideLines, pair b"big.txt" bigText, pair b"dir/b.rs" b"fn alpha() {}\n", pair b"dir/c.md" b"# alpha alpha\n", pair b"dir/-x.md" b"dash\n", pair b"dir/.hidden.txt" b"alpha hidden\n", pair b"dir/.gitignore" b"ignored.txt\n", pair b"dir/ignored.txt" b"alpha ignored\n", pair b"dir/sub/deep.rs" b"// alpha deep\n", pair b"links/real.txt" b"alpha\n"]
+
+-- Symbolic links: each name, and what it points to.
+def links : List (Prod Bytes Bytes) := [pair b"links/file.txt" b"real.txt", pair b"links/folder" b"../dir/sub"]
+
+-- Cases.
+def searchCases : List Case := [same "search: lines of a file" "search" "'pattern':'alpha','paths':['@/a.txt']" "-e~alpha~--~@/a.txt", same "search: a pattern that starts with -" "search" "'pattern':'-x','fixed':true,'paths':['@/a.txt']" "-F~-e~-x~--~@/a.txt", same "search: quotes and a dollar sign" "search" "'pattern':'\\'q\\' $HOME','fixed':true,'paths':['@/a.txt']" "-F~-e~\"q\" $HOME~--~@/a.txt", same "search: context" "search" "'pattern':'Beta','context':1,'paths':['@/a.txt']" "-C~1~-e~Beta~--~@/a.txt", same "search: before and after win over context" "search" "'pattern':'beta','case':'ignore','word':true,'context':2,'before':0,'after':1,'paths':['@/a.txt']" "-i~-w~-B~0~-A~1~-e~beta~--~@/a.txt", same "search: smart case, invert" "search" "'pattern':'alpha','case':'smart','invert':true,'paths':['@/a.txt']" "-S~-v~-e~alpha~--~@/a.txt", same "search: types and depth" "search" "'pattern':'alpha','types':['rs','md'],'max_depth':1,'paths':['@/dir']" "-t~rs~-t~md~-d~1~-e~alpha~--~@/dir", same "search: globs, hidden and ignored files" "search" "'pattern':'alpha','globs':['*.txt'],'hidden':true,'no_ignore':true,'show':'files','paths':['@/dir']" "-g~**/*.txt~--hidden~--no-ignore~-l~-e~alpha~--~@/dir", same "search: count over a file and a folder" "search" "'pattern':'alpha','show':'count','paths':['@/a.txt','@/dir']" "-c~-e~alpha~--~@/a.txt~@/dir", same "search: matches" "search" "'pattern':'[a-z]+','show':'matches','max_per_file':2,'max_columns':3,'max_file_bytes':1000,'paths':['@/a.txt']" "-o~-m~2~--max-columns~3~--max-file-bytes~1000~-e~[a-z]+~--~@/a.txt"]
+
+def otherCases : List Case := [same "files: a folder" "files" "'paths':['@/dir']" "--files~--limit~0~--~@/dir", same "files: types, hidden, ignored, depth" "files" "'paths':['@/dir'],'types':['txt'],'hidden':true,'no_ignore':true,'max_depth':1" "--files~-t~txt~--hidden~--no-ignore~-d~1~--limit~0~--~@/dir", same "files: globs" "files" "'paths':['@/dir'],'globs':['!*.md']" "--files~-g~!*.md~--limit~0~--~@/dir", same "files: the glob * with hidden files is no limit" "files" "'paths':['@/dir'],'globs':['*'],'hidden':true" "--files~--hidden~--limit~0~--~@/dir", same "extract: a line range" "extract" "'start_line':2,'end_line':3,'paths':['@/a.txt']" "--lines~2:3~--limit~0~--~@/a.txt", same "extract: from a line to the end, two files" "extract" "'start_line':3,'paths':['@/a.txt','@/t.csv']" "--lines~3:~--limit~0~--~@/a.txt~@/t.csv", same "extract: fields, both separators" "extract" "'fields':[2,-1,0],'separator':',','output_separator':'','end_line':2,'paths':['@/t.csv']" "--lines~:2~--fields~2,-1,0~--sep~,~--ofs~~-e~~--limit~0~--~@/t.csv", same "extract: fields keep the empty lines" "extract" "'fields':[1],'separator':',','paths':['@/t.csv']" "--fields~1~--sep~,~-e~~--limit~0~--~@/t.csv", same "extract: only lines that fit a pattern" "extract" "'fields':[1],'pattern':'^d','max_columns':3,'paths':['@/t.csv']" "--fields~1~-e~^d~--max-columns~3~--limit~0~--~@/t.csv"]
+
+def skippedNote : Text := "--- skipped\nnot UTF-8 text, too large (over 2 MiB, or over max_file_bytes in search) or not readable:\n"
+
+def beforeFirst : Prod Int Text := pair 1 ""
+
+-- The same line that many times, with its numbers.
+def numbered : Nat -> Text -> Text := fun (n : Nat) (line : Text) => second (fold (fun (p : Prod Int Text) => pair (intAdd (first p) 1) "{second p}{intToText (first p)}:{line}\n") beforeFirst n)
+
+-- The lines 1 to 540 of the output for many.txt have 7992 bytes. The next line has 15 bytes and does not fit in 8000.
+def shownLines : Text := numbered 540 "xxxxxxxxxx"
+
+-- The lines 1 to 675 of the output for short.txt have 7992 bytes. The next line has 12 bytes.
+def sizeCases : List Case := [prints "many short lines" "extract" "'start_line':1,'paths':['@/short.txt']" 0 "{numbered 675 "xxxxxxx"}--- cut: 7992 of 128894 bytes are shown; ask for fewer lines or fields\n", prints "too many lines for errgrep" "extract" "'start_line':1,'paths':['@/letters.txt']" 2 "errgrep gave exit 125\nlangc: RUN_OOM: main: the arena limit is reached\nerrgrep ran out of memory or steps: ask for fewer lines or fields, or use a pattern that fits fewer lines\n", prints "no match in many lines" "extract" "'start_line':1,'pattern':'zzz','paths':['@/letters.txt']" 0 "no lines\n"]
+
+-- One row for each form of a glob, and the files that it must give.
+def globRuns : List (Prod Text Text) := (fun (rust top others : Text) => ([pair "*.rs" rust, pair "[c-z]*.rs" "@/dir/sub/deep.rs\n", pair "d*p.r?" "@/dir/sub/deep.rs\n", pair "**/*.rs" rust, pair "**/deep.rs" "@/dir/sub/deep.rs\n", pair "**/dir/*.rs" rust, pair "**/sub/*.rs" "@/dir/sub/deep.rs\n", pair "!*.md" rust, pair "!**/*.md" rust, pair "!sub" top, pair "!**/sub" top, pair "!*.rs" others])) "@/dir/b.rs\n@/dir/sub/deep.rs\n" "@/dir/-x.md\n@/dir/b.rs\n@/dir/c.md\n" "@/dir/-x.md\n@/dir/c.md\n"
+
+-- With hidden files: a name that starts with a dot fits a * at the start of a glob.
+def hiddenRuns : List (Prod Text Text) := [pair "*.txt" "@/dir/.hidden.txt\n", pair "**/*.txt" "@/dir/.hidden.txt\n", pair ".*" "@/dir/.gitignore\n@/dir/.hidden.txt\n", pair ".h*" "@/dir/.hidden.txt\n"]
+
+def hiddenRunCases : List Case := listAppend (map (fun (r : Prod Text Text) => prints "hidden files with the glob {first r}" "files" "'globs':['{first r}'],'hidden':true,'paths':['@/dir']" 0 (second r)) hiddenRuns) (map (fun (r : Prod Text Text) => prints "search in hidden files with the glob {first r}" "search" "'pattern':'^','show':'files','globs':['{first r}'],'hidden':true,'paths':['@/dir']" 0 (second r)) hiddenRuns)
+
+def globRunCases : List Case := listAppend (map (fun (r : Prod Text Text) => prints "files with the glob {first r}" "files" "'globs':['{first r}'],'paths':['@/dir']" 0 (second r)) globRuns) (map (fun (r : Prod Text Text) => prints "search with the glob {first r}" "search" "'pattern':'^','show':'files','globs':['{first r}'],'paths':['@/dir']" 0 (second r)) globRuns)
+
+-- A link in a folder is left out. A link that is named is read.
+def linkCases : List Case := [prints "files: links in a folder" "files" "'paths':['@/links']" 0 "@/links/real.txt\n", prints "search: links in a folder" "search" "'pattern':'alpha','show':'files','paths':['@/links']" 0 "@/links/real.txt\n", prints "search: a link that is named" "search" "'pattern':'alpha','paths':['@/links/file.txt']" 0 "1:alpha\n", prints "files: a link to a folder that is named" "files" "'paths':['@/links/folder']" 0 "@/links/folder/deep.rs\n"]
+
+def formCases : List Case := listAppend (listAppend globRunCases (listAppend hiddenRunCases linkCases)) [prints "one glob for each choice" "files" "'globs':['*.rs','*.md'],'paths':['@/dir']" 0 "@/dir/-x.md\n@/dir/b.rs\n@/dir/c.md\n@/dir/sub/deep.rs\n", prints "the globs [c-z]* and !c*" "files" "'globs':['[c-z]*','!c*'],'paths':['@/dir']" 0 "@/dir/sub/deep.rs\n", prints "two globs after !" "files" "'globs':['!*.rs','!*.txt'],'paths':['@/dir']" 0 "@/dir/-x.md\n@/dir/c.md\n", prints "no matches" "search" "'pattern':'zzz','paths':['@/dir']" 0 "no matches\n", prints "no files" "files" "'types':['zig'],'paths':['@/dir']" 0 "no files\n", prints "no lines" "extract" "'start_line':50,'paths':['@/a.txt']" 0 "no lines\n", prints "errors after the matches" "search" "'pattern':'^alpha','paths':['@/none','@/a.txt']" 0 "1:alpha -x one\n3:alpha,3,\"q\" $HOME\n--- errors\nerrgrep: @/none: No such file or directory\n", prints "skipped files" "search" "'pattern':'alpha','show':'count','paths':['@/a.txt','@/nul.bin','@/latin.txt','@/empty.txt']" 0 "@/a.txt:3\n{skippedNote}@/nul.bin\n@/latin.txt\n", prints "skipped: over max_file_bytes" "search" "'pattern':'alpha','max_file_bytes':5,'paths':['@/a.txt']" 0 "no matches\n{skippedNote}@/a.txt\n", prints "skipped: extract of a file over 2 MiB" "extract" "'end_line':1,'paths':['@/big.txt']" 0 "no lines\n{skippedNote}@/big.txt\n", prints "the limit" "search" "'pattern':'alpha','limit':2,'paths':['@/a.txt']" 0 "1:alpha -x one\n3:alpha,3,\"q\" $HOME\n--- limit: errgrep stopped at 2 results; narrow the call or set limit (at most 2000)\n", prints "the cut and the limit" "search" "'pattern':'x','limit':600,'paths':['@/many.txt']" 0 "{shownLines}--- cut: 7992 of 8892 bytes are shown; narrow the pattern or the paths, or use show \"files\" or \"count\"\n--- limit: errgrep stopped at 600 results; narrow the call or set limit (at most 2000)\n", prints "the cut" "search" "'pattern':'x','limit':2000,'paths':['@/many.txt']" 0 "{shownLines}--- cut: 7992 of 14877 bytes are shown; narrow the pattern or the paths, or use show \"files\" or \"count\"\n", prints "the cut of a large output" "extract" "'start_line':1,'max_columns':2000,'paths':['@/wide.txt']" 0 "1:{wideLine}2:{wideLine}3:{wideLine}--- cut: 6006 of 2003893 bytes are shown; ask for fewer lines or fields\n", prints "over 4 MiB of output" "extract" "'start_line':1,'max_columns':2000,'paths':['@/wide.txt','@/wide2.txt','@/wide3.txt']" 2 "stopped: more than 4194304 bytes of output or 1048576 bytes of errors; narrow the call\n", prints "a bad pattern" "search" "'pattern':'(','paths':['@/a.txt']" 2 "errgrep gave exit 2\nerrgrep: pattern error: unclosed group '('\n", prints "only a missing file" "search" "'pattern':'a','paths':['@/none']" 2 "errgrep gave exit 2\nerrgrep: @/none: No such file or directory\n"]
+
+def globForms : Need := "must be like *.ts, test*.ts, **/*.ts, **/src/*.ts, !*.md or !**/*.md. A folder can stand only after **/, and not after a !. A name without a folder can hold a ?, or a * after its start, only if it starts with another character and has no **/ before it. Give two globs for \{a,b}, write a set like [a-z0-9], and write ? for another special character"
+
+def longGlobs : Need := "must have at most 2048 bytes in all"
+
+def regexForms : Need := "must have after each \\ one of d D w W s S t r, or a character that is not a letter or digit. Outside a set, \\b and \\B are right too, but not \\< and \\>: write < or > for the character, and \\b for a word limit. For \\A write ^, and for \\z and \\Z write $. \\n can stand only in a set that starts with [^: the search goes line by line. There is no \\1, \\p\{L} or \\x41. The only flag is (?i), at the start. For a part write (?i:...). There is no (?-i). For \{,3} write \{0,3}, and for \{,} write *. A repeat is like \{1,2}: no spaces, and a number has at most 9 digits. For a plain \{ write \\\{. A set must end with ] and cannot have &&, -- or ~~: write the character one time, and a - first or last in the set. A [ in a set must be \\[: write [0-9] or \\d, not [[:digit:]]"
+
+-- 8192 times \d as JSON text, in 24576 bytes.
+def manyEscapes : Text := fold (fun (t : Text) => "{t}{t}") "\\\\d" 13
+
+-- 3 bytes, doubled that many times.
+def abc : Nat -> Text := fun (n : Nat) => fold (fun (t : Text) => "{t}{t}") "abc" n
+
+-- That many globs of 255 bytes. The request with 125 of them has a little less than 32768 bytes.
+def manyGlobs : Nat -> Text := fun (n : Nat) => (fun (g : Text) => fold (fun (t : Text) => "{t}'{g}',") "" n) (fold (fun (t : Text) => "a{t}") "" 255)
+
+def refusedCases : List Case := [prints "refused: a class such as [[:digit:]]" "search" "'pattern':'[[:digit:]]','paths':['@/a.txt']" 2 "refused: pattern {regexForms}\n", prints "refused: a backreference" "extract" "'end_line':9,'pattern':'(a)\\\\1','paths':['@/a.txt']" 2 "refused: pattern {regexForms}\n", prints "refused: the last of many escapes" "search" "'pattern':'{manyEscapes}\\\\1','paths':['@/a.txt']" 2 "refused: pattern {regexForms}\n", prints "refused: a glob that leaves out nothing" "files" "'globs':['!./b.rs'],'paths':['@/dir']" 2 "refused: globs {globForms}\n", prints "refused: a folder in a glob" "files" "'paths':['@/dir'],'globs':['sub/*.rs']" 2 "refused: globs {globForms}\n", prints "refused: a request that is too long" "files" "'paths':['@/dir'],'globs':['{abc 14}']" 2 "refused: request must be at most 32768 bytes\n", prints "refused: a glob that is too long" "files" "'paths':['@/dir'],'globs':['{abc 13}']" 2 "refused: globs {longGlobs}\n", prints "refused: many globs that are too long" "files" "'paths':['@/dir'],'globs':[{manyGlobs 125}'']" 2 "refused: globs {longGlobs}\n", prints "refused: the last of many globs" "files" "'paths':['@/dir'],'globs':[{manyGlobs 8}'']" 2 "refused: globs {globForms}\n", prints "refused: a folder after !" "files" "'paths':['@/dir'],'globs':['!sub/*.rs']" 2 "refused: globs {globForms}\n", prints "refused: a folder after !**/" "files" "'paths':['@/dir'],'globs':['!**/dir/sub']" 2 "refused: globs {globForms}\n", prints "refused: two * in a glob that starts with *" "files" "'paths':['@/dir'],'globs':['*e*']" 2 "refused: globs {globForms}\n", prints "refused: a glob that starts with ?" "search" "'pattern':'a','paths':['@/dir'],'globs':['?.rs']" 2 "refused: globs {globForms}\n", prints "refused: a set that starts with !" "files" "'paths':['@/dir'],'globs':['[!b]*']" 2 "refused: globs {globForms}\n", prints "refused: a glob with an error" "files" "'paths':['@/dir'],'globs':['![']" 2 "refused: globs {globForms}\n", prints "refused: choices in a glob" "files" "'paths':['@/dir'],'globs':['*.\{rs,md}']" 2 "refused: globs {globForms}\n", prints "refused: a backslash in a glob" "files" "'paths':['@/dir'],'globs':['b\\\\.rs']" 2 "refused: globs {globForms}\n", prints "refused: a set with ^ in a glob" "search" "'pattern':'a','paths':['@/dir'],'globs':['[^b]*']" 2 "refused: globs {globForms}\n", prints "refused: a set with ^ after !" "files" "'paths':['@/dir'],'globs':['![^b]*']" 2 "refused: globs {globForms}\n", prints "refused: a glob that starts with !-" "files" "'paths':['@/dir'],'globs':['!-x.md']" 2 "refused: globs {globForms}\n", prints "refused: unknown input" "search" "'cwd':'/','pattern':'a','paths':['@/dir']" 2 "refused: cwd is not an input of search\n", prints "refused: a relative path" "files" "'paths':['dir']" 2 "refused: paths must be absolute paths\n", prints "refused: types for a file" "search" "'pattern':'a','types':['rs'],'paths':['@/a.txt']" 2 "refused: types acts only in folders, and no path is a folder\n", prints "refused: files of a file" "files" "'paths':['@/a.txt']" 2 "refused: paths must be folders: @/a.txt is not a folder\n", prints "refused: extract of a folder" "extract" "'end_line':1,'paths':['@/dir']" 2 "refused: paths must be files: @/dir is not a file\n", prints "refused: a device" "search" "'pattern':'a','paths':['/dev/null']" 2 "refused: paths must be files or folders: /dev/null is neither\n", pair "refused: not JSON" (pair "\{" (inr (pair 2 "refused: the request is not valid JSON (character 1)\n")))]
+
+-- The run.
+def put : Bytes -> Script Unit := fun (b : Bytes) => scriptBind (Result StdioErr Unit) Unit (writeStdout b) (fun (_ : Result StdioErr Unit) => scriptPure Unit unit)
+
+def run : Words -> Bytes -> Script Seen := fun (ws : Words) (input : Bytes) => option (scriptPure Seen notSeen) (fun (sp : CmdSpec) => scriptBind ProcResult Seen (procRun sp input) (fun (r : ProcResult) => scriptPure Seen (seenOf r))) (cmdSpec ws (durationOf 150000000000) 1048576 65536)
+
+def wantOf : Folder -> Want -> Script Seen := fun (d : Folder) (w : Want) => either (fun (options : Text) => scriptBind Seen Seen (run (wordsOf (inFolder d "/Users/oobi/.local/bin/errgrep~{options}")) b"") (fun (s : Seen) => scriptPure Seen (foundSome s))) (fun (p : Prod Nat Text) => scriptPure Seen (some (pair (first p) (textToBytes (inFolder d (second p)))))) w
+
+def runOne : Text -> Folder -> Case -> Script Bool := fun (runner : Text) (d : Folder) (c : Case) => scriptBind Seen Bool (wantOf d (second (second c))) (fun (want : Seen) => scriptBind Seen Bool (run (wordsOf "/Users/oobi/.local/bin/langc~run~{runner}~main") (asJson d (first (second c)))) (fun (seen : Seen) => scriptBind Unit Bool (put (lineOf (first c) seen want)) (fun (_ : Unit) => scriptPure Bool (meets seen want))))
+
+def runAll : Text -> Folder -> List Case -> Script TestTally := fun (runner : Text) (d : Folder) (cases : List Case) => fold (fun (c : Case) (rest : Script TestTally) => scriptBind Bool TestTally (runOne runner d c) (fun (passed : Bool) => scriptBind TestTally TestTally rest (fun (t : TestTally) => scriptPure TestTally (count passed t)))) (scriptPure TestTally (pair 0 0)) cases
+
+def under : FsPath -> Bytes -> FsPath := fun (root : FsPath) (name : Bytes) => option root (fun (r : FsPath) => option root (fun (p : FsPath) => p) (fsPathJoin root r)) (fsPath name)
+
+def worked : Result FsErr Unit -> Bool := fun (r : Result FsErr Unit) => resultCase FsErr Unit Bool (fun (_ : FsErr) => false) (fun (_ : Unit) => true) r
+
+def writeAll : FsPath -> Script Bool := fun (root : FsPath) => fold (fun (f : Prod Bytes Bytes) (rest : Script Bool) => scriptBind (Result FsErr Unit) Bool (fsWrite (under root (first f)) (second f)) (fun (r : Result FsErr Unit) => scriptBind Bool Bool rest (fun (more : Bool) => scriptPure Bool (boolAnd (worked r) more)))) (scriptPure Bool true) fixtures
+
+def linkAll : FsPath -> Script Bool := fun (root : FsPath) => fold (fun (l : Prod Bytes Bytes) (rest : Script Bool) => scriptBind Seen Bool (run [b"/bin/ln", b"-s", second l, fsPathBytes (under root (first l))] b"") (fun (s : Seen) => scriptBind Bool Bool rest (fun (more : Bool) => scriptPure Bool (boolAnd (meets s (some (pair 0 b""))) more)))) (scriptPure Bool true) links
+
+def stop : Bytes -> Script ExitCode := fun (b : Bytes) => scriptBind Unit ExitCode (put b) (fun (_ : Unit) => scriptPure ExitCode (exitCodeOf 2))
+
+def finish : TestTally -> Script ExitCode := fun (t : TestTally) => scriptBind Unit ExitCode (put (textToBytes (first (endOf t)))) (fun (_ : Unit) => scriptPure ExitCode (second (endOf t)))
+
+def allCases : List Case := listAppend searchCases (listAppend otherCases (listAppend formCases (listAppend sizeCases refusedCases)))
+
+def testIn : Text -> FsPath -> Script ExitCode := fun (runner : Text) (root : FsPath) => scriptBind (Result FsErr Unit) ExitCode (fsMkdir (under root b"dir/sub") true) (fun (_ : Result FsErr Unit) => scriptBind (Result FsErr Unit) ExitCode (fsMkdir (under root b"links") true) (fun (_ : Result FsErr Unit) => scriptBind Bool ExitCode (writeAll root) (fun (written : Bool) => scriptBind Bool ExitCode (linkAll root) (fun (linked : Bool) => boolIf (boolAnd written linked) (option (stop b"the folder name is not UTF-8\n") (fun (d : Folder) => scriptBind TestTally ExitCode (runAll runner d allCases) finish) (bytesToText (fsPathBytes root))) (stop b"the test files could not be written\n")))))
+
+def onInt : Interrupt -> Script ExitCode := fun (_ : Interrupt) => exit ExitCode (exitCodeOf 130)
+
+def home : Text := "/Users/oobi/Documents/errgrep-tool/runner.lang"
+
+def runnerIn : List Bytes -> Text := fun (args : List Bytes) => option home (fun (b : Bytes) => option home (fun (t : Text) => t) (bytesToText b)) (listGet args 0)
+
+def main : Entry := entryOf 268435456 0 (scriptBind (List Bytes) ExitCode argv (fun (args : List Bytes) => scriptBind (Result FsErr FsPath) ExitCode fsTempdir (fun (r : Result FsErr FsPath) => resultCase FsErr FsPath (Script ExitCode) (fun (_ : FsErr) => stop b"no temporary folder\n") (testIn (runnerIn args)) r))) onInt
+
+-- Laws.
+def one : Seen := some (pair 0 b"a\n")
+
+def lawMeets : Path (List Bool) [meets one one, meets one (some (pair 0 b"a")), meets one (some (pair 1 b"a\n")), meets notSeen notSeen, meets one notSeen] [true, false, false, false, false] := refl
+
+def lawFoundSome : Path (List Seen) (map foundSome [one, some (pair 0 b""), some (pair 1 b"a\n"), notSeen]) [one, notSeen, notSeen, notSeen] := refl
+
+def lawJson : Path Bytes (asJson "/t" (call "files" "'paths':['@/d']")) (textToBytes "\{\"tool\":\"files\",\"input\":\{\"paths\":[\"/t/d\"]}}") := refl
+
+def lawLine : Path (Prod Bytes Bytes) (pair (lineOf "x" one one) (lineOf "y" notSeen one)) (pair b"ok   x\n" b"FAIL y, got no exit code\n\nwanted exit 0\na\n\n") := refl
+
+def lawEnd : Path (List (Prod Text ExitCode)) (map endOf [count true (pair 1 0), count false (pair 2 0), pair 0 0]) [pair "2 passed, 0 failed\n" (exitCodeOf 0), pair "2 passed, 1 failed\n" (exitCodeOf 1), pair "0 passed, 0 failed\n" (exitCodeOf 1)] := refl
+
+-- Laws of runner.lang.
+def ask : Text -> Text -> Text := fun (tool input : Text) => "\{\"tool\":\"{tool}\",\"input\":\{{input}}}"
+
+def askSearch : Text -> Text := fun (rest : Text) => ask "search" "\"pattern\":\"a\",\"paths\":[\"/d\"]{rest}"
+
+def askFiles : Text -> Text := fun (rest : Text) => ask "files" "\"paths\":[\"/d\"]{rest}"
+
+def askExtract : Text -> Text := fun (rest : Text) => ask "extract" "\"paths\":[\"/f\"]{rest}"
+
+def searching : Limit -> Words -> Option FieldName -> Tool := fun (n : Limit) (size : Words) (inFolders : Option FieldName) => inl (pair n (pair size inFolders))
+
+def pathsIn : Text -> List FsPath := fun (t : Text) => fold (fun (b : Bytes) (rest : List FsPath) => option rest (fun (p : FsPath) => cons p rest) (fsPath b)) nil (wordsOf t)
+
+def asked : Tool -> Text -> Text -> Result Refusal Request := fun (tool : Tool) (options paths : Text) => resOk Refusal Request (pair tool (pair (wordsOf options) (pathsIn paths)))
+
+-- A request and what it must give.
+def Good : Type 0 := Prod Text (Result Refusal Request)
+
+def goodSearches : List Good := [pair (askSearch "") (asked (searching 200 nil none) "-e~a~--limit~200" "/d"), pair (ask "search" "\"pattern\":\"-x\",\"paths\":[\"/d\",\"/e f\"],\"fixed\":true,\"word\":true,\"invert\":true,\"case\":\"ignore\",\"show\":\"lines\",\"context\":2,\"before\":0,\"after\":100,\"types\":[\"rs\",\"c++\"],\"globs\":[\"!*.md\"],\"hidden\":true,\"no_ignore\":true,\"max_depth\":1,\"max_per_file\":1,\"max_file_bytes\":1,\"limit\":2000,\"max_columns\":2000") (asked (searching 2000 (wordsOf "--max-file-bytes~1") (some "types")) "-e~-x~-F~-w~-v~-i~-C~2~-B~0~-A~100~-t~rs~-t~c++~-g~!*.md~--hidden~--no-ignore~-d~1~-m~1~--max-file-bytes~1~--limit~2000~--max-columns~2000" "/d~/e f"), pair (ask "search" "\"pattern\":\"\\\"$HOME\\\" 'q'\",\"paths\":[\"/d\"],\"case\":\"smart\",\"show\":\"matches\",\"max_per_file\":9007199254740991,\"limit\":1,\"max_columns\":1") (asked (searching 1 nil none) "-e~\"$HOME\" 'q'~-S~-o~-m~9007199254740991~--limit~1~--max-columns~1" "/d"), pair (askSearch ",\"case\":\"sensitive\",\"show\":\"files\",\"globs\":[\"*.rs\"]") (asked (searching 200 nil (some "globs")) "-e~a~-l~-g~**/*.rs~--limit~200" "/d"), pair (askSearch ",\"show\":\"count\",\"fixed\":false,\"word\":false,\"invert\":false,\"hidden\":false,\"no_ignore\":false,\"types\":[]") (asked (searching 200 nil none) "-e~a~-c~--limit~200" "/d"), pair (askSearch ",\"show\":\"matches\",\"invert\":false,\"context\":0") (refuse Request "context" "works only with show \"lines\"")]
+
+def goodOthers : List Good := [pair (askFiles "") (asked filesTool "--files~--limit~0" "/d"), pair (askFiles ",\"types\":[\"md\"],\"globs\":[\"a*\"],\"hidden\":true,\"no_ignore\":true,\"max_depth\":3") (asked filesTool "--files~--limit~0~-t~md~-g~a*~--hidden~--no-ignore~-d~3" "/d"), pair (askExtract ",\"start_line\":2") (asked extractTool "--lines~2:~--limit~0" "/f"), pair (askExtract ",\"start_line\":2,\"end_line\":3") (asked extractTool "--lines~2:3~--limit~0" "/f"), pair (askExtract ",\"end_line\":3,\"pattern\":\"-p\"") (asked extractTool "--lines~:3~-e~-p~--limit~0" "/f"), pair (askExtract ",\"start_line\":2,\"end_line\":2,\"fields\":[1,0,-1],\"separator\":\",\",\"output_separator\":\"\",\"max_columns\":2000") (asked extractTool "--lines~2:2~--fields~1,0,-1~--sep~,~--ofs~~-e~~--max-columns~2000~--limit~0" "/f"), pair (askExtract ",\"fields\":[2],\"pattern\":\"a\"") (asked extractTool "--fields~2~-e~a~--limit~0" "/f")]
+
+def lawOptions : Path (List (Result Refusal Request)) (map (fun (c : Good) => parse (first c)) (listAppend goodSearches goodOthers)) (map (fun (c : Good) => second c) (listAppend goodSearches goodOthers)) := refl
+
+-- A request, and the refusal that it must give.
+def Bad : Type 0 := Prod Text (Prod FieldName Need)
+
+def bad : Text -> FieldName -> Need -> Bad := fun (request : Text) (name : FieldName) (need : Need) => pair request (pair name need)
+
+def badSearch : Text -> FieldName -> Need -> Bad := fun (rest : Text) (name : FieldName) (need : Need) => bad (askSearch ",{rest}") name need
+
+def badExtract : Text -> FieldName -> Need -> Bad := fun (rest : Text) (name : FieldName) (need : Need) => bad (askExtract rest) name need
+
+def badPattern : Text -> Need -> Bad := fun (json : Text) (need : Need) => bad (ask "search" "\"pattern\":{json},\"paths\":[\"/d\"]") "pattern" need
+
+def badPaths : Text -> Need -> Bad := fun (json : Text) (need : Need) => bad (ask "files" "\"paths\":{json}") "paths" need
+
+def badShapes : List Bad := [bad "[]" "request" "must be a JSON object", bad "\{\"input\":\{}}" "tool" "is required", bad (ask "grep" "") "tool" "must be \"search\", \"files\" or \"extract\"", bad "\{\"tool\":7}" "tool" "must be \"search\", \"files\" or \"extract\"", bad "\{\"tool\":\"files\"}" "input" "is required", bad "\{\"tool\":\"files\",\"input\":7}" "input" "must be a JSON object", badSearch "\"cwd\":\"/\"" "cwd" "is not an input of search", bad (askFiles ",\"limit\":5") "limit" "is not an input of files", badExtract ",\"fields\":[1],\"max_file_bytes\":5" "max_file_bytes" "is not an input of extract", bad (ask "search" "\"paths\":[\"/d\"]") "pattern" "is required", badPattern "7" "must be text", badPattern "\"\"" "must not be empty", badPattern "\"a\\nb\"" "must not contain a line break: the search goes line by line", badPattern "\"a\\u0000\"" "must not contain a NUL character", bad (ask "files" "") "paths" "is required", badPaths "7" "must be a list of text", badPaths "[7]" "must be a list of text", badPaths "[]" "must have 1 to 64 paths", badPaths "[\"d\"]" "must be absolute paths", badPaths "[\"/d\",\"\"]" "must be absolute paths", badPaths "[\"/a\\nb\"]" "must not contain a line break", badPaths "[\"/a\\u0000\"]" "must not contain a NUL character"]
+
+def badValues : List Bad := [badSearch "\"fixed\":1" "fixed" "must be true or false", badSearch "\"case\":\"any\"" "case" "must be \"sensitive\", \"ignore\" or \"smart\"", badSearch "\"case\":7" "case" "must be text", badSearch "\"show\":\"all\"" "show" "must be \"lines\", \"files\", \"count\" or \"matches\"", badSearch "\"context\":-1" "context" "must be a whole number from 0 to 100", badSearch "\"context\":101" "context" "must be a whole number from 0 to 100", badSearch "\"before\":101" "before" "must be a whole number from 0 to 100", badSearch "\"after\":1.5" "after" "must be a whole number from 0 to 100", badSearch "\"after\":101" "after" "must be a whole number from 0 to 100", badSearch "\"limit\":0" "limit" "must be a whole number from 1 to 2000", badSearch "\"limit\":2001" "limit" "must be a whole number from 1 to 2000", badSearch "\"max_columns\":0" "max_columns" "must be a whole number from 1 to 2000", badSearch "\"max_columns\":2001" "max_columns" "must be a whole number from 1 to 2000", badSearch "\"max_depth\":0" "max_depth" "must be a whole number from 1 to 9007199254740991", badSearch "\"max_per_file\":0" "max_per_file" "must be a whole number from 1 to 9007199254740991", badSearch "\"max_file_bytes\":0" "max_file_bytes" "must be a whole number from 1 to 9007199254740991", badSearch "\"max_file_bytes\":9007199254740992" "max_file_bytes" "must be a whole number from 1 to 9007199254740991", badSearch "\"types\":\"rs\"" "types" "must be a list of text", badSearch "\"types\":[\"rs\",\".rs\"]" "types" "must be extensions without the dot (letters, digits, _, + and -)", badSearch "\"types\":[\"\"]" "types" "must be extensions without the dot (letters, digits, _, + and -)", badSearch "\"globs\":[\"\"]" "globs" globForms, badSearch "\"globs\":[\"!\"]" "globs" globForms, badSearch "\"globs\":[\"a\",\"! \"]" "globs" globForms]
+
+def badPairs : List Bad := [badSearch "\"show\":\"files\",\"context\":1" "context" "works only with show \"lines\"", badSearch "\"show\":\"count\",\"before\":1" "before" "works only with show \"lines\"", badSearch "\"show\":\"matches\",\"after\":1" "after" "works only with show \"lines\"", badSearch "\"show\":\"files\",\"max_per_file\":1" "max_per_file" "does not work with show \"files\" or \"count\"", badSearch "\"show\":\"count\",\"max_per_file\":1" "max_per_file" "does not work with show \"files\" or \"count\"", badSearch "\"show\":\"files\",\"max_columns\":1" "max_columns" "does not work with show \"files\" or \"count\"", badSearch "\"show\":\"count\",\"max_columns\":1" "max_columns" "does not work with show \"files\" or \"count\"", badSearch "\"show\":\"matches\",\"invert\":true" "invert" "does not work with show \"matches\"", badExtract "" "start_line, end_line or fields" "is required", badExtract ",\"pattern\":\"a\"" "start_line, end_line or fields" "is required", badExtract ",\"start_line\":3,\"end_line\":2" "end_line" "must not be less than start_line", badExtract ",\"start_line\":0" "start_line" "must be a whole number from 1 to 9007199254740991", badExtract ",\"end_line\":0" "end_line" "must be a whole number from 1 to 9007199254740991", badExtract ",\"fields\":[]" "fields" "must not be empty", badExtract ",\"fields\":[1.5]" "fields" "must be a list of whole numbers", badExtract ",\"fields\":1" "fields" "must be a list of whole numbers", badExtract ",\"end_line\":1,\"separator\":\",\"" "separator" "works only with fields", badExtract ",\"end_line\":1,\"output_separator\":\",\"" "output_separator" "works only with fields", badExtract ",\"fields\":[1],\"separator\":\"\"" "separator" "must not be empty", badExtract ",\"fields\":[1],\"max_columns\":2001" "max_columns" "must be a whole number from 1 to 2000", badExtract ",\"fields\":[1],\"pattern\":\"\"" "pattern" "must not be empty"]
+
+def badRequests : List Bad := listAppend badShapes (listAppend badValues badPairs)
+
+def lawRefused : Path (List (Result Refusal Request)) (map (fun (c : Bad) => parse (first c)) badRequests) (map (fun (c : Bad) => refuse Request (first (second c)) (second (second c))) badRequests) := refl
+
+def Regex : Type 0 := Text
+
+-- errgrep gets these as they are.
+def goodRegexes : List Regex := ["a.c", "^def [a-z_]+\\(", "\\d\\D\\w\\W\\s\\S\\b\\B\\t\\r", "\\.\\*\\\\\\[\\]\\-\\/\\_\\é", "\\\\1", "\\\\p\{L}", "\\\\n", "\\\\<b>", "\\[[a]", "[a-z0-9_]", "[^a-z]", "[]a]", "[^]a]", "[^^]", "[a^]", "[\\d\\D\\w\\W\\s\\S\\t\\r]", "[^\\d\\D\\w\\W\\s\\S\\n\\t\\r]", "a[^\\n]b", "[^]\\n]", "[\\<\\>]", "a&&b", "[&]", "[&a&]", "[&\\&]", "a\{2}", "a\{0,2}", "a\{2,}", "a\{,b}", "a\\\{,2}", "[\{,2}]", "a\\\{,}", "[\{,}]", "[\\[\\]\\\\]", "[a\\]b]", "[^\\]]*\\[", "[\\^a]", "[\\\\]1", "[:digit:]", "a]b", "[a][b]", "(a|b)\{2,3}?", "(?i)a(?:b)(?=c)(?!d)(?<=e)(?<!f)", "(", "a\{b", "é", "(?i)abc", "(?i:ab)c", "a(?i:b)", "\\(?i)", "[(?i)]", "a\{123456789}", "a\{123456789,}", "a\{1,123456789}", "fn main() \{", "fn main() \{}", "\{ }", "\{ x }", "a\{b}", "\{\"a\": 1}", "a\\\{ 1,2 }b", "[\{ 1,2 }]", "\{1, 2, 3}", "\{1 2}", "\{1, b}", "\{ 1", "[a-]", "[-a]", "[^-a]", "[a-z-]", "[-a-]", "[~]", "[~a~]", "[~\\~]", "a--b", "a~~b", "[ -~]"]
+
+-- errgrep reads a part of these as plain characters and gives no message, or it cannot read them.
+def badRegexes : List Regex := ["[[:digit:]]", "[[:alpha:]_]", "[^[:space:]]", "[a[b]", "[[]", "[[.a.]]", "[a-z&&[^b]]", "[][:digit:]]", "[^][:digit:]]", "[^^[]", "\\p\{L}", "\\P\{L}", "\\pL", "(a)\\1", "\\0", "\\9", "\\k<x>", "\\x41", "\\u0041", "\\cA", "\\f", "\\v", "\\h", "\\Qa.b\\E", "\\G", "\\K", "\\R", "\\a", "\\y", "\\\\\\1", "\\[\\1", "[\\b]", "[\\B]", "[\\A]", "[\\z]", "[\\Z]", "[\\p\{L}]", "[\\x41]", "[\\1]", "[a", "[]", "[^]", "[", "[a\\]", "a\\", "\\<b", "b\\>", "a\\n", "\\n", "\\\\\\n", "[\\n]", "a[,\\n]", "[]\\n]", "[a^\\n]", "\\Aa", "a\\z", "a\\Z", "a\{,2}", "(ab)\{,12}c", "a\{,0123456789}", "a\{,}", "(ab)\{,}c", "[a-c&&b]", "[^a&&b]", "[&&]", "[]&&a]", "(?-i:a)b", "(?i)a(?-i:b)", "(?-i)abc", "(?i)(?-i)abc", "(?i)(?i)abc", "(?s)abc", "a(?i)b", "a(?-i)b", "a(?s)b", "a(?im)b", "a(?i-s)b", "a(?^)b", "((?i)a)b", "a|(?i)b", "^(?i)a", "a(?i)", "\\\\(?i)a", "[a](?i)b", "(?i)a(?-i)b", "a\{ 1,2 }b", "a\{1, 2}b", "a\{2 }b", "a\{ 2}b", "a\{1 ,2}b", "a\{1,2 }b", "a\{1, }b", "a\{ ,2}b", "a\{, 2}b", "a\{ , }b", "a\{1,\t2}b", "a\{  2  }b", "a\{1234567890}", "a\{0000000001}", "a\{1234567890,}", "a\{1,1234567890}", "a\{1234567890,2}", "a\{18446744073709551617}", "[a-z--b]", "[--a]", "[a--]", "[^--a]", "[]--a]", "[--]", "[\\w--a]", "[a~~b]", "[~~]", "[^~~a]", "[]~~a]", "[\\w~~a]"]
+
+-- The grammar takes each good pattern and no bad one.
+def lawRegexes : Path (Prod (List Regex) (List Regex)) (pair (filter isRegex goodRegexes) (filter isRegex badRegexes)) (pair goodRegexes nil) := refl
+
+def askPattern : Text -> Text -> Regex -> Text := fun (tool rest : Text) (p : Regex) => ask tool "\"pattern\":{jsonPrint (jsonText p)},{rest}"
+
+-- The pattern is one word, also with a ~ in it.
+def searched : Text -> Regex -> Result Refusal Request := fun (options : Text) (p : Regex) => resOk Refusal Request (pair (searching 200 nil none) (pair (cons b"-e" (cons (textToBytes p) (wordsOf "{options}--limit~200"))) (pathsIn "/d")))
+
+def goodPatterns : List Good := map (fun (p : Regex) => pair (askPattern "search" "\"paths\":[\"/d\"]" p) (searched "" p)) goodRegexes
+
+-- With fixed, the same texts are plain text.
+def fixedPatterns : List Good := map (fun (p : Regex) => pair (askPattern "search" "\"paths\":[\"/d\"],\"fixed\":true" p) (searched "-F~" p)) badRegexes
+
+def badPatterns : List Good := listAppend (map (fun (p : Regex) => pair (askPattern "search" "\"paths\":[\"/d\"],\"fixed\":false" p) (refuse Request "pattern" regexForms)) badRegexes) (map (fun (p : Regex) => pair (askPattern "extract" "\"paths\":[\"/f\"],\"end_line\":3" p) (refuse Request "pattern" regexForms)) badRegexes)
+
+def patternCases : List Good := cons (pair (askPattern "extract" "\"paths\":[\"/f\"],\"end_line\":3" "\\d[^]\\d]") (asked extractTool "--lines~:3~-e~\\d[^]\\d]~--limit~0" "/f")) (listAppend goodPatterns (listAppend fixedPatterns badPatterns))
+
+def lawPatterns : Path (List (Result Refusal Request)) (map (fun (c : Good) => parse (first c)) patternCases) (map (fun (c : Good) => second c) patternCases) := refl
+
+def Glob : Type 0 := Text
+
+-- A name in each folder. The same names are accepted after a !.
+def nameGlobs : List Glob := ["a.ts", "a*b?c", "a*", "[a]*b*", ".*", ".a", "a.", "...a", "a b.ts", "é.ts", "a-b", "^a", "a,b", "#a", "(a)", "[a]", "[a-c].ts", "[0-9A-Z_a-z]*", "x[ab]y", "[a-a]"]
+
+-- Names that start with a *. They are accepted after a ! and after **/ too.
+def starGlobs : List Glob := ["*", "*.ts", "*[ab]", "*a b", "*.a.b"]
+
+-- Names without * and ?. They are accepted after a ! and after **/ too.
+def exactGlobs : List Glob := ["a.ts", "[ab].ts", "node_modules", "a b", ".a"]
+
+-- With a folder, a glob is compared with the whole path.
+def folderGlobs : List Glob := ["**/src/*.ts", "**/a/b/c", "**/a*/?/[a-z]*.ts", "**/*/a", "**/.a/b", "**/*a*/b?"]
+
+-- Refused with a ! and without.
+def badGlobs : List Glob := ["*a*", "*a?", "*?", "?", "?a", "[!a]*", "[!a-c0-9]x", "a[!b]", "", " ", "a ", "-", "-a", ".", "..", "...", "**", "***", "a**b", "**/", "/", "/a", "a/", "a//b", "a/**", "a/**/b", "*/a", "*a/b", "?/a", "./a", "a/..", "**/a/", "**//a", "**/./a", "**/../a", "**/a/.", "**/a/..", "**/a/**", "**/a/**/b", "**/**/a", "**/a*", "**/a*b", "**/*a*", "**/?", "**/[!a]", "**/[!a]/b", "**/[a/b]", "\{a,b}", "*.\{ts,rs}", "a}", "a\\b", "a\\", "[a", "a]", "[]", "[]a]", "[a-]", "[-a]", "[b-a]", "[a-b-c]", "[a^]", "[^a]", "[!]", "[é]", "[.]", "[[]", "[/]", "a!b", "a\u{0}", "a\tb", "a\nb", "a ", "a b"]
+
+def badPathGlobs : List Glob := ["src/*.ts", "a/b", "[ab]/c", ".a/b"]
+
+def badNots : List Glob := ["!!a", "!!a/b", "![!a]", "!a[!b]", "!a/[!b]", "![!a]/b", "!src/*.ts", "!a/b/c", "!a*/?b/*", "![ab]c/*.ts", "!.a/b", "!a/*/b"]
+
+def excluding : List Glob -> List Glob := fun (globs : List Glob) => map (fun (g : Glob) => "!{g}") globs
+
+-- Each glob, and each glob after a !.
+def withNot : List Glob -> List Glob := fun (globs : List Glob) => listAppend globs (excluding globs)
+
+def askGlob : Glob -> Text := fun (g : Glob) => askFiles ",\"globs\":[{jsonPrint (jsonText g)}]"
+
+def asGiven : Glob -> Glob := fun (g : Glob) => g
+
+def leftOut : Glob -> Glob := fun (g : Glob) => "!{g}"
+
+def deep : Glob -> Glob := fun (g : Glob) => "**/{g}"
+
+-- The form in a request, and the form that errgrep gets.
+def takenGlobs : (Glob -> Glob) -> (Glob -> Glob) -> List Glob -> List Good := fun (given sent : Glob -> Glob) (globs : List Glob) => map (fun (g : Glob) => pair (askGlob (given g)) (asked filesTool "--files~--limit~0~-g~{sent g}" "/d")) globs
+
+-- errgrep gets a * at the start only after **/, and all other names without it.
+def taken : List Good := fold (fun (more rest : List Good) => listAppend more rest) (takenGlobs asGiven asGiven nameGlobs) [takenGlobs leftOut leftOut nameGlobs, takenGlobs asGiven deep starGlobs, takenGlobs deep deep starGlobs, takenGlobs leftOut leftOut starGlobs, takenGlobs (fun (g : Glob) => leftOut (deep g)) leftOut starGlobs, takenGlobs asGiven asGiven exactGlobs, takenGlobs deep asGiven exactGlobs, takenGlobs leftOut leftOut exactGlobs, takenGlobs (fun (g : Glob) => leftOut (deep g)) leftOut exactGlobs, takenGlobs asGiven asGiven folderGlobs]
+
+def refusedGlobs : List Glob -> List Good := fun (globs : List Glob) => map (fun (g : Glob) => pair (askGlob g) (refuse Request "globs" globForms)) globs
+
+def globCases : List Good := listAppend taken (refusedGlobs (listAppend (withNot badGlobs) (listAppend badPathGlobs (listAppend badNots (excluding folderGlobs)))))
+
+def lawGlobs : Path (List (Result Refusal Request)) (map (fun (c : Good) => parse (first c)) globCases) (map (fun (c : Good) => second c) globCases) := refl
+
+-- A request for files with one item more than the number.
+def manyItems : FieldName -> Nat -> Text := fun (name : FieldName) (n : Nat) => (fun (more : Text) => askFiles ",\"{name}\":[\"a\"{more}]") (fold (fun (t : Text) => "{t},\"a\"") "" n)
+
+def manyWords : Text -> Nat -> Text := fun (word : Text) (n : Nat) => fold (fun (t : Text) => "{t}~{word}~a") "--files~--limit~0" n
+
+def tooManyItems : Need := "must have at most 200 items"
+
+-- One number, and one more for each step.
+def ones : Nat -> Text := fun (n : Nat) => fold (fun (t : Text) => "{t},1") "1" n
+
+def manyFields : Nat -> Text := fun (n : Nat) => askExtract ",\"fields\":[{ones n}]"
+
+def lawManyItems : Path (List (Result Refusal Request)) [parse (manyItems "types" 199), parse (manyItems "globs" 199), parse (manyFields 199), parse (manyItems "types" 200), parse (manyItems "globs" 200), parse (manyFields 200)] [asked filesTool (manyWords "-t" 200) "/d", asked filesTool (manyWords "-g" 200) "/d", asked extractTool "--fields~{ones 199}~-e~~--limit~0" "/f", refuse Request "types" tooManyItems, refuse Request "globs" tooManyItems, refuse Request "fields" tooManyItems] := refl
+
+-- A request with one path more than the number.
+def manyPaths : Nat -> Text := fun (n : Nat) => (fun (more : Text) => ask "files" "\"paths\":[\"/p\"{more}]") (fold (fun (t : Text) => "{t},\"/p\"") "" n)
+
+def accepted : Result Refusal Request -> Bool := fun (r : Result Refusal Request) => resultCase Refusal Request Bool (fun (_ : Refusal) => false) (fun (_ : Request) => true) r
+
+def lawPathCount : Path (Prod Bool (Result Refusal Request)) (pair (accepted (parse (manyPaths 63))) (parse (manyPaths 64))) (pair true (refuse Request "paths" "must have 1 to 64 paths")) := refl
+
+def lawRefusalLine : Path (Prod Bytes Bytes) (pair (refusalLine (inl (jsonTruncated 1))) (refusalLine (inr (pair "paths" "is required")))) (pair b"refused: the request is not valid JSON (character 1)\n" b"refused: paths is required\n") := refl
+
+def lawNotJson : Path (Result Refusal Request) (parse "\{") (resErr Refusal Request (inl (jsonTruncated 1))) := refl
+
+def lawCommand : Path (Prod Words Words) (pair (commandLine (wordsOf "-l~-e~a") (pathsIn "/d~/e f")) (skipWords (searching 5 (wordsOf "--max-file-bytes~9") none) (pathsIn "/a"))) (pair (wordsOf "/Users/oobi/.local/bin/errgrep~-l~-e~a~--~/d~/e f") (wordsOf "/Users/oobi/.local/bin/errgrep~-l~-F~-e~~--max-file-bytes~9~--~/a")) := refl
+
+def lawSpec : Path (Option CmdSpec) (specOf (pair filesTool (pair (wordsOf "--files") (pathsIn "/d")))) (cmdSpec (wordsOf "/Users/oobi/.local/bin/errgrep~--files~--~/d") (durationOf 120000000000) 4194304 1048576) := refl
+
+-- The first three fit. Two have a character of 4 bytes at the edge. The last one is not UTF-8: the cut moves only 3 bytes back.
+def longOutputs : List Bytes := [b"", b"12345678", b"1234567\n", b"123\n5678\nabc\n", b"12\n4567890\n", b"\n123456789\n", b"1234567\n9\n", b"123456789\n", textToBytes "abcde😀f", textToBytes "abcd😀f", b"abc\x80\x80\x80\x80\x80\x80"]
+
+def lawCut : Path (List Bytes) (map (cut b"; ask less" 8) longOutputs) [b"", b"12345678\n", b"1234567\n", b"123\n--- cut: 4 of 13 bytes are shown; ask less\n", b"12\n--- cut: 3 of 11 bytes are shown; ask less\n", b"\n--- cut: 1 of 11 bytes are shown; ask less\n", b"1234567\n--- cut: 8 of 10 bytes are shown; ask less\n", b"12345678\n--- cut: 8 of 10 bytes are shown; ask less\n", b"abcde\n--- cut: 5 of 10 bytes are shown; ask less\n", textToBytes "abcd😀\n--- cut: 8 of 9 bytes are shown; ask less\n", b"abc\x80\x80\n--- cut: 5 of 9 bytes are shown; ask less\n"] := refl
+
+def lawMidChar : Path (List Bool) (map isMidChar [b"", b"\x7f", b"\x80", b"\xbf", b"\xc0"]) [false, false, true, true, false] := refl
+
+def letters : Int -> Bytes := fun (n : Int) => part (fold (fun (b : Bytes) => bytesConcat b b) b"a" 14) 0 n
+
+def after : Int -> Bytes -> Bytes := fun (n : Int) (b : Bytes) => part b n (lenOf b)
+
+-- A request with one path of / and n letters.
+def longPath : Int -> Text := fun (n : Int) => ask "files" "\"paths\":[\"/{option "" (fun (t : Text) => t) (bytesToText (letters n))}\"]"
+
+def lawPathLength : Path (Prod Bool (Result Refusal Request)) (pair (accepted (parse (longPath 1022))) (parse (longPath 1023))) (pair true (refuse Request "paths" "must be paths of at most 1023 bytes")) := refl
+
+def lettersText : Int -> Text := fun (n : Int) => option "" (fun (t : Text) => t) (bytesToText (letters n))
+
+def quoted : Int -> Text := fun (n : Int) => "\"{lettersText n}\""
+
+-- One glob for each number, with that many letters.
+def askGlobs : List Int -> Text := fun (ns : List Int) => (fun (globs : Text) => askFiles ",\"globs\":[{globs}]") (textJoin "," (map quoted ns))
+
+def lawGlobBytes : Path (List (Result Refusal Request)) (map (fun (ns : List Int) => parse (askGlobs ns)) [[1024, 1024], [2049], [1024, 1025]]) [asked filesTool "--files~--limit~0~-g~{lettersText 1024}~-g~{lettersText 1024}" "/d", refuse Request "globs" longGlobs, refuse Request "globs" longGlobs] := refl
+
+-- A request with spaces at its end, so that it has that many bytes.
+def padded : Int -> Bytes := fun (n : Int) => part (bytesConcat (textToBytes (askFiles "")) (fold (fun (b : Bytes) => bytesConcat b b) b" " 16)) 0 n
+
+def lawRequest : Path (List (Result Refusal Request)) (map readRequest [padded 32768, padded 32769, b"\xff"]) [asked filesTool "--files~--limit~0" "/d", refuse Request "request" "must be at most 32768 bytes", refuse Request "request" "must be UTF-8 text"] := refl
+
+-- 8000 and 2000 bytes are shown whole; one byte more is cut.
+def lawShownEdge : Path (List Bytes) [after 8000 (shown filesTool (letters 8000)), after 8000 (shown filesTool (letters 8001)), after 2011 (errorPart (letters 2000)), after 2011 (errorPart (letters 2001)), after 8000 (shown (searching 2 nil none) (bytesConcat (letters 8001) (limitMark 2)))] [b"\n", b"\n--- cut: 8000 of 8001 bytes are shown; narrow the paths, types or globs\n", b"\n", b"\n--- cut: 2000 of 2001 bytes are shown\n", b"\n--- cut: 8000 of 8002 bytes are shown; narrow the pattern or the paths, or use show \"files\" or \"count\"\n--- limit: errgrep stopped at 2 results; narrow the call or set limit (at most 2000)\n"] := refl
+
+-- The last line of errgrep changes only if it is a line of its own with the limit of this search.
+def lawLimit : Path (List Bytes) (map (shown (searching 2 nil none)) [b"1:a\n2:a\n[errgrep: truncated at 2 matches; pass --limit 0 or narrow scope]\n", b"1:a\n[errgrep: truncated at 3 matches; pass --limit 0 or narrow scope]\n", b"1:[errgrep: truncated at 2 matches; pass --limit 0 or narrow scope]\n"]) [b"1:a\n2:a\n--- limit: errgrep stopped at 2 results; narrow the call or set limit (at most 2000)\n", b"1:a\n[errgrep: truncated at 3 matches; pass --limit 0 or narrow scope]\n", b"1:[errgrep: truncated at 2 matches; pass --limit 0 or narrow scope]\n"] := refl
+
+def outcomes : List ProcResult := [procExited 0 b"" b"", procExited 0 b"1:a\n" b"", procExited 0 b"1:a\n" b"warn", procExited 1 b"" b"", procExited 1 b"" b"warn\n", procExited 2 b"1:a\n" b"gone\n", procExited 2 b"" b"bad\n", procExited 125 b"1:a\n" b"oom\n", procSignaled 9 b"x" b"", procTimedOut b"x" b"", procOver, procSpawnFailed fsNotFound]
+
+def lawReply : Path (List Reply) (map (reply (searching 200 nil none) b"--- skipped\n") outcomes) [inr b"--- skipped\n", inr b"1:a\n--- skipped\n", inr b"1:a\n--- errors\nwarn\n--- skipped\n", inr b"no matches\n--- skipped\n", inr b"no matches\n--- errors\nwarn\n--- skipped\n", inr b"1:a\n--- errors\ngone\n--- skipped\n", inl b"errgrep gave exit 2\nbad\n", inl b"errgrep gave exit 125\noom\n", inl b"errgrep was stopped by signal 9\n", inl b"stopped after 120 s: narrow the paths\n", inl b"stopped: more than 4194304 bytes of output or 1048576 bytes of errors; narrow the call\n", inl b"errgrep could not be started: look at /Users/oobi/.local/bin/errgrep\n"] := refl
+
+def lawNothing : Path (Prod Reply Reply) (pair (reply filesTool b"" (procExited 1 b"" b"")) (reply extractTool b"" (procExited 1 b"" b""))) (pair (inr b"no files\n") (inr b"no lines\n")) := refl
+
+def noMemory : Bytes := b"langc: RUN_OOM: main: the arena limit is reached\n"
+
+def noSteps : Bytes := b"langc: RUN_FUEL: main: the evaluation takes more than 20000000 steps\n"
+
+-- Only exit 125 with one of these two errors gets the advice.
+def lawAdvice : Path (List Bytes) [advice (searching 200 nil none) 125 noMemory, advice filesTool 125 noMemory, advice extractTool 125 noSteps, advice extractTool 125 (bytesConcat b"gone\n" noMemory), advice extractTool 124 noMemory, advice extractTool 126 noMemory, advice extractTool 125 b"langc: RUN_STATE: main: a\n", advice extractTool 125 b"", advice extractTool 125 b"\xff", advice filesTool 125 (bytesConcat noMemory noMemory)] [b"errgrep ran out of memory or steps: use show \"files\", or a pattern that fits fewer lines\n", b"errgrep ran out of memory or steps: narrow the paths, types or globs\n", b"errgrep ran out of memory or steps: ask for fewer lines or fields, or use a pattern that fits fewer lines\n", b"errgrep ran out of memory or steps: ask for fewer lines or fields, or use a pattern that fits fewer lines\n", b"", b"", b"", b"", b"", b"errgrep ran out of memory or steps: narrow the paths, types or globs\n"] := refl
+
+def lawRanOut : Path Reply (reply extractTool b"--- skipped\n" (procExited 125 b"" b"langc: RUN_OOM: \n")) (inl b"errgrep gave exit 125\nlangc: RUN_OOM: \nerrgrep ran out of memory or steps: ask for fewer lines or fields, or use a pattern that fits fewer lines\n") := refl
+
+def kinds : List (Option FsKind) := [none, some fsKindFile, some fsKindDir, some fsKindOther]
+
+def lawKinds : Path (Prod (List Bool) (List Bool)) (pair (map isFile kinds) (map isFolder kinds)) (pair [false, true, false, false] [false, false, true, false]) := refl
+
+def aFile : Place := pair (fsPathOf b"/f") (some fsKindFile)
+
+def aFolder : Place := pair (fsPathOf b"/d") (some fsKindDir)
+
+def gone : Place := pair (fsPathOf b"/gone") none
+
+-- A pipe or a device. errgrep could wait for it without end.
+def aDevice : Place := pair (fsPathOf b"/v") (some fsKindOther)
+
+def lawPlaces : Path (List (Result Refusal Unit)) [preflight filesTool [aDevice], preflight extractTool [aFile, aDevice], preflight (searching 1 nil none) [aFolder, aDevice], preflight filesTool [aFolder, gone], preflight filesTool [aFolder, aFile], preflight extractTool [aFile, gone], preflight extractTool [aFile, aFolder], preflight (searching 1 nil (some "types")) [aFile, gone], preflight (searching 1 nil (some "types")) [aFile, aFolder], preflight (searching 1 nil (some "types")) [gone], preflight (searching 1 nil none) [aFile]] [refuse Unit "paths" "must be folders: /v is not a folder", refuse Unit "paths" "must be files: /v is not a file", refuse Unit "paths" "must be files or folders: /v is neither", accept Unit unit, refuse Unit "paths" "must be folders: /f is not a folder", accept Unit unit, refuse Unit "paths" "must be files: /d is not a file", refuse Unit "types" "acts only in folders, and no path is a folder", accept Unit unit, accept Unit unit, accept Unit unit] := refl
+
+def lawWantsCheck : Path (List Bool) [wantsCheck [aFile] (procExited 1 b"" b""), wantsCheck [aFile] (procExited 0 b"x\n" b""), wantsCheck [aFile, gone] (procExited 2 b"x\n" b"y\n"), wantsCheck [aFile, gone] (procExited 2 b"" b"y\n"), wantsCheck [aFolder, gone] (procExited 1 b"" b""), wantsCheck [aFile, aFolder] (procTimedOut b"x\n" b""), wantsCheck [aFile, aFile, aFolder] (procExited 0 b"x\n" b""), wantsCheck [aFile] (procSignaled 9 b"x\n" b""), wantsCheck [aFile] (procSpawnFailed fsNotFound), wantsCheck [aFile] procOver] [true, false, true, false, false, false, true, false, false, false] := refl
+
+def lawSkipNote : Path (List Bytes) (map (skipNote (pathsIn "/a~/b")) [procExited 0 b"/a\n" b"", procExited 0 b"/a\n/b\n" b"", procExited 1 b"" b"", procExited 125 b"" b"", procTimedOut b"/a\n" b"", procExited 2 b"/a\n" b"gone\n", procExited 3 b"/a\n/b\n" b""]) [b"--- skipped\nnot UTF-8 text, too large (over 2 MiB, or over max_file_bytes in search) or not readable:\n/b\n", b"", b"--- skipped\nnot UTF-8 text, too large (over 2 MiB, or over max_file_bytes in search) or not readable:\n/a\n/b\n", b"--- skipped\nthe check for skipped files failed\n", b"--- skipped\nthe check for skipped files failed\n", b"--- skipped\nnot UTF-8 text, too large (over 2 MiB, or over max_file_bytes in search) or not readable:\n/b\n", b"--- skipped\nthe check for skipped files failed\n"] := refl
