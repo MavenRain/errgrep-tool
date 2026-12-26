@@ -37,11 +37,13 @@ An install copies three files to `/Users/oobi/.claude/skills/errgrep` and nothin
 
 ## The hook
 
-The plugin also has a PreToolUse hook for Bash. It denies `errgrep` in Bash when a tool of the plugin can do the job, and its message names the tool. Bash stays open for `errgrep` in these cases:
+The plugin also has a PreToolUse hook for Bash. It denies `errgrep` in Bash, and its message names the tool. Bash stays open for `errgrep` in these cases:
 
 - The sandbox is off for that call.
 - The command contains the text `[skip-disk]` or `[hard-handoff-override]`.
-- The call comes from an agent type that has Bash but not these tools: `claude-code-guide`, `wf-builder`, `wf-closer`, `wf-mechanical`, `wf-reviewer` or `wf-verifier`.
+- The call comes from the agent type `claude-code-guide`, which has Bash but not these tools. If another agent type on your machine has Bash but not these tools, add its name to the command in `hooks/hooks.json`.
+
+The guard looks only at the first word of the command: `errgrep`, `/Users/oobi/.local/bin/errgrep` or `~/.local/bin/errgrep`. For each other command it is silent, also for `cat FILE | errgrep x`. It does not test if a tool fits, so it denies `errgrep --help` too.
 
 The hook starts `/Users/oobi/.claude/hooks/bash-tool-first-guard`. That program is not in this repo. Without it, the hook command ends with exit 127 and denies nothing. For another machine, keep only `"modules": ["./register.ts"]` in `hooks/hooks.json`.
 

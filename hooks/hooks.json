@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/Users/oobi/.claude/hooks/bash-tool-first-guard errgrep claude-code-guide wf-builder wf-closer wf-mechanical wf-reviewer wf-verifier",
+            "command": "/Users/oobi/.claude/hooks/bash-tool-first-guard errgrep claude-code-guide",
             "timeout": 10
           }
         ]
