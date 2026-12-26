@@ -6,7 +6,7 @@ A Claude Code plugin with three tools, so that Claude can search files with errg
 - `mcp__errgrep__files` lists the files in folders. Example: `{"paths": ["/Users/oobi/Documents/errgrep-tool"], "types": ["lang"]}`
 - `mcp__errgrep__extract` prints a range of lines, or some fields of each line. Example: `{"paths": ["/Users/oobi/Documents/errgrep-tool/try.lang"], "start_line": 1, "end_line": 2}`
 
-`hooks/register.ts` (the loader) registers the tools, describes each field and starts one sandboxed process for each call. All other logic is in `runner.lang`.
+`hooks/register.ts` (the loader) registers the tools, describes each field and starts one sandboxed process for each call. All other logic of the tools is in `runner.lang`.
 
 Live test on 2026-12-25: in one `claude -p` session, Claude called the three tools five times. Each result was right, and one of them was a refused glob.
 
@@ -16,8 +16,9 @@ Live test on 2026-12-25: in one `claude -p` session, Claude called the three too
 - `langc` of [errand-lang](https://github.com/MavenRain/errand-lang) at `/Users/oobi/.local/bin/langc`
 - This folder at `/Users/oobi/Documents/errgrep-tool`
 - For the gate only: `claude` at `/Users/oobi/.local/bin/claude`
+- For the hook only: `bash-tool-first-guard` at `/Users/oobi/.claude/hooks/bash-tool-first-guard`
 
-These paths are fixed in the loader, its test, `runner.lang`, `runner_test.lang`, `gate.lang` and `try.lang`. Change them for another machine.
+These paths are fixed in the loader, its test, `hooks/hooks.json`, `runner.lang`, `runner_test.lang`, `gate.lang` and `try.lang`. Change them for another machine.
 
 ## Install: read this first
 
@@ -26,11 +27,23 @@ The loader holds the only `sandbox: true`. A person or a script that can edit th
 - Install the loader as real files, in a folder below `~/.claude` that sandboxed commands cannot write.
 - Do not install it as a link to this folder.
 - Do not use `--plugin-dir` on this folder for daily work.
-- After each change here, read the diff of the loader before you copy it again.
+- After each change here, read the diff of the loader and of `hooks/hooks.json` before you copy them again. The command in `hooks/hooks.json` does not run in the sandbox.
 
 `runner.lang` and `langc` stay in folders that a sandboxed script can write. That is accepted, because they run only in the sandbox.
 
 If the sandbox is off or not available, the tools give an error and start nothing.
+
+An install copies three files to `/Users/oobi/.claude/skills/errgrep` and nothing else: `hooks/register.ts`, `hooks/hooks.json` and `.claude-plugin/plugin.json`.
+
+## The hook
+
+The plugin also has a PreToolUse hook for Bash. It denies `errgrep` in Bash when a tool of the plugin can do the job, and its message names the tool. Bash stays open for `errgrep` in these cases:
+
+- The sandbox is off for that call.
+- The command contains the text `[skip-disk]` or `[hard-handoff-override]`.
+- The call comes from an agent type that has Bash but not these tools: `claude-code-guide`, `wf-builder`, `wf-closer`, `wf-mechanical`, `wf-reviewer` or `wf-verifier`.
+
+The hook starts `/Users/oobi/.claude/hooks/bash-tool-first-guard`. That program is not in this repo. Without it, the hook command ends with exit 127 and denies nothing. For another machine, keep only `"modules": ["./register.ts"]` in `hooks/hooks.json`.
 
 ## The result
 
@@ -124,3 +137,7 @@ errgrep lists a folder with `fd`. If `fd` is not there, fails or needs more than
 The gate was tried on two copies with a changed text and on an empty folder. It failed each time, as it must.
 
 Not tested: a cancel. After a cancel or a time limit, errgrep or a process that it started may go on for some time. They only read files.
+
+## License
+
+MIT OR Apache-2.0.
